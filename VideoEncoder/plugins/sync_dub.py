@@ -19,6 +19,7 @@ Cancel:  /sync cancel
 
 import asyncio
 import contextvars
+import io
 import os
 import re
 import shutil
@@ -41,17 +42,23 @@ _SYNC: dict = {}            # user_id -> session
 _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sync")
 
 
+_LOG_CV: contextvars.ContextVar = contextvars.ContextVar("sync_log", default=None)
+
+
 async def _bg(fn, *args, **kwargs):
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     job = job_ctl.CURRENT.get()
+    lg = _LOG_CV.get()
 
     def _run():
         AS.set_cancel((lambda: bool(job is not None and getattr(job, "cancelled", False))) if job is not None else None)
+        AS.set_log(lg)
         try:
             return ctx.run(fn, *args, **kwargs)
         finally:
             AS.set_cancel(None)
+            AS.set_log(None)
 
     return await loop.run_in_executor(_POOL, _run)
 
@@ -127,6 +134,24 @@ def _parse_args(text: str) -> dict:
 def _fmt_streams(info: dict) -> str:
     a = ", ".join(f"{x['lang']}/{x['codec']}/{x['channels']}ch" for x in info["audio"]) or "—"
     return f"🔊 {a} • 💬 subs: {info['sub']}"
+
+
+async def _send_log(bot: Client, uid: int, lg, sess: dict, why: str):
+    """Fail hone par poora log (.txt) user ko bhejo — wajah dikhane ke liye."""
+    try:
+        head = [f"=== SYNC FAIL LOG ===", f"time: {time.strftime('%Y-%m-%d %H:%M:%S')}", f"reason: {why}", ""]
+        try:
+            head.append(await _bg(AS.env_info))
+        except Exception as e:
+            head.append(f"env_info error: {e}")
+        head += ["", f"args: {sess.get('args')}", f"fan: {sess.get('fan')}", f"orig: {sess.get('orig')}",
+                 f"fan_info: {sess.get('fan_info')}", f"orig_info: {sess.get('orig_info')}", "", "--- steps ---"]
+        body = "\n".join(head) + "\n" + (lg.text() if lg else "(no log)") + "\n"
+        buf = io.BytesIO(body.encode("utf-8", "replace"))
+        buf.name = "sync_log.txt"
+        await bot.send_document(uid, buf, caption=f"🧪 Sync fail log — {why[:150]}")
+    except Exception as e:
+        LOGGER.warning(f"[Sync] log send fail: {e!r}")
 
 
 def _kb():
@@ -336,6 +361,11 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
     fi, oi = sess["fan_info"], sess["orig_info"]
     orig, fan = sess["orig"], sess["fan"]
     os.makedirs(sess["workdir"], exist_ok=True)
+    lg = AS.SyncLog()
+    _LOG_CV.set(lg)
+    lg.add(f"mode={mode} args={args}")
+    lg.add(f"fan : {os.path.basename(fan)} size={os.path.getsize(fan) / 1048576:.1f}MB info={fi}")
+    lg.add(f"orig: {os.path.basename(orig)} size={os.path.getsize(orig) / 1048576:.1f}MB info={oi}")
     prog = {"text": "<b>🔎 Sync shuru ho gaya...</b>"}
     stop = asyncio.Event()
     watcher = asyncio.ensure_future(_watch(status, prog, stop))
@@ -400,11 +430,17 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         raise
     except AS.SyncError as e:
         stop.set()
-        await status.edit(f"❌ <b>Sync fail:</b> {e}", parse_mode=ParseMode.HTML)
+        lg.add(f"SyncError: {e}")
+        await _say(status, f"❌ <b>Sync fail:</b> {e}\n\n📎 Poora log file bhej raha hoon (wajah dekhne ke liye).")
+        if str(e) != "Cancelled":
+            await _send_log(bot, uid, lg, sess, str(e))
     except Exception as e:
+        import traceback
         LOGGER.error(f"[Sync] error: {e}", exc_info=True)
         stop.set()
-        await status.edit(f"❌ Sync error: <code>{e}</code>", parse_mode=ParseMode.HTML)
+        lg.add("EXCEPTION: " + traceback.format_exc())
+        await _say(status, f"❌ Sync error: <code>{e}</code>\n\n📎 Poora log file bhej raha hoon.")
+        await _send_log(bot, uid, lg, sess, f"{type(e).__name__}: {e}")
     finally:
         stop.set()
         try:

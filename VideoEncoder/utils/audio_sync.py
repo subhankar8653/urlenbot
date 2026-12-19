@@ -43,6 +43,55 @@ class SyncError(Exception):
 _TL = threading.local()
 
 
+class SyncLog:
+    """Ek sync job ka poora log (har ffmpeg command, return code, stderr, signal stats) — fail hone par file bana ke
+    user ko bheja jaata hai taaki wajah dikh sake."""
+
+    def __init__(self):
+        self.lines = []
+        self.t0 = time.time()
+
+    def add(self, msg: str):
+        self.lines.append(f"[{time.time() - self.t0:7.1f}s] {msg}")
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+def set_log(log):
+    _TL.log = log
+
+
+def log(msg: str):
+    lg = getattr(_TL, "log", None)
+    if lg is not None:
+        try:
+            lg.add(str(msg))
+        except Exception:
+            pass
+
+
+def _short_cmd(cmd) -> str:
+    return " ".join(str(x) if " " not in str(x) else f'"{x}"' for x in cmd)[:900]
+
+
+def env_info() -> str:
+    out = []
+    for tool in ("ffmpeg", "ffprobe"):
+        path = shutil.which(tool)
+        try:
+            v = subprocess.run([path or tool, "-version"], capture_output=True, text=True, timeout=15).stdout.splitlines()[0]
+        except Exception as e:
+            v = f"NOT FOUND ({e})"
+        out.append(f"{tool}: {v}  [{path}]")
+    try:
+        import numpy
+        out.append(f"numpy: {numpy.__version__}")
+    except Exception as e:
+        out.append(f"numpy: MISSING ({e})")
+    return "\n".join(out)
+
+
 def set_cancel(fn):
     """fn() -> True ho to chalta hua kaam ruk jaye (SyncError 'Cancelled')."""
     _TL.cancel = fn
@@ -96,7 +145,13 @@ def _popen_wait(cmd, stdout=None, stderr=None, stdin_data=None, timeout=3600, on
     finally:
         for th in threads:
             th.join(timeout=2)
-    return p.returncode, b"".join(out_chunks), b"".join(err_chunks)
+    rc, ob, eb = p.returncode, b"".join(out_chunks), b"".join(err_chunks)
+    try:
+        log(f"CMD rc={rc} {time.time() - t0:.1f}s out={len(ob)}B :: {_short_cmd(cmd)}"
+            + (f"\n      stderr: {eb.decode('utf-8', 'ignore')[-500:].strip()}" if rc != 0 or (not ob and eb) else ""))
+    except Exception:
+        pass
+    return rc, ob, eb
 
 
 async def aprobe(path: str, timeout: int = 60) -> dict:
@@ -177,27 +232,47 @@ def _run_raw(cmd: list, timeout: int = 600) -> bytes:
     return out or b""
 
 
-def video_signal(path: str, start: float, dur: float):
-    """(motion, bright_change) — dono float32 arrays, FPS Hz. Khaali ho to (None, None)."""
+def _frames_to_sig(raw: bytes):
     np = _np()
-    ff = shutil.which("ffmpeg") or "ffmpeg"
-    st = max(0.0, start)
-    # -copyts + fps start_time: frame i ka time EXACT container-pts st + i/FPS hota hai (warna ~1-2 frame ka bias aata tha)
-    raw = _run_raw([ff, "-nostdin", "-v", "error", "-copyts", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(path),
-                    "-an", "-sn", "-dn", "-map", "0:v:0",
-                    "-vf", f"fps=fps={FPS}:start_time={st:.3f}:round=near,scale=32:18:flags=area,format=gray",
-                    "-f", "rawvideo", "-pix_fmt", "gray", "-"])
     fsz = 32 * 18
     n = len(raw) // fsz
     if n < FPS * 5:
-        return None, None
+        return None, None, n
     fr = np.frombuffer(raw[: n * fsz], dtype=np.uint8).reshape(n, fsz).astype(np.float32)
     motion = np.zeros(n, dtype=np.float32)
     motion[1:] = np.abs(fr[1:] - fr[:-1]).mean(axis=1)
     bright = fr.mean(axis=1)
     bchg = np.zeros(n, dtype=np.float32)
     bchg[1:] = np.abs(bright[1:] - bright[:-1])
-    return motion, bchg
+    return motion, bchg, n
+
+
+def video_signal(path: str, start: float, dur: float):
+    """(motion, bright_change) — dono float32 arrays, FPS Hz. Khaali ho to (None, None).
+    3 tareeke (pehla fail ho to agla): exact timestamps → simple seek → poori decode."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    st = max(0.0, start)
+    vf = f"scale=32:18:flags=area,format=gray"
+    tail = ["-an", "-sn", "-dn", "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    attempts = [
+        ("exact-ts", [ff, "-nostdin", "-v", "error", "-copyts", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(path)]
+         + tail[:5] + ["-vf", f"fps=fps={FPS}:start_time={st:.3f}:round=near,{vf}"] + tail[5:]),
+        ("simple-seek", [ff, "-nostdin", "-v", "error", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(path)]
+         + tail[:5] + ["-vf", f"fps={FPS},{vf}"] + tail[5:]),
+        ("full-decode", [ff, "-nostdin", "-v", "error", "-i", str(path), "-ss", f"{st:.3f}", "-t", f"{dur:.3f}"]
+         + tail[:5] + ["-vf", f"fps={FPS},{vf}"] + tail[5:]),
+    ]
+    for name, cmd in attempts:
+        if name == "full-decode" and st > 900:
+            continue                                  # bahut door ka window — poori decode bahut slow
+        raw = _run_raw(cmd)
+        m, b, n = _frames_to_sig(raw)
+        np = _np()
+        std = float(m.std()) if m is not None else -1.0
+        log(f"video_signal[{name}] {os.path.basename(str(path))} @{st:.0f}s+{dur:.0f}s -> frames={n} bytes={len(raw)} motion_std={std:.3f}")
+        if m is not None and std > 1e-3:
+            return m, b
+    return None, None
 
 
 def audio_signal(path: str, audio_idx: int, start: float, dur: float):
@@ -205,9 +280,14 @@ def audio_signal(path: str, audio_idx: int, start: float, dur: float):
     np = _np()
     ff = shutil.which("ffmpeg") or "ffmpeg"
     sr = 8000
-    raw = _run_raw([ff, "-nostdin", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-t", f"{dur:.3f}", "-i", str(path),
-                    "-map", f"0:a:{audio_idx}", "-vn", "-sn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
+    raw = b""
+    for idx in ((audio_idx, 0) if audio_idx else (0,)):
+        raw = _run_raw([ff, "-nostdin", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-t", f"{dur:.3f}", "-i", str(path),
+                        "-map", f"0:a:{idx}", "-vn", "-sn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
+        if len(raw) // 2 >= sr * 5:
+            break
     n = len(raw) // 2
+    log(f"audio_signal {os.path.basename(str(path))} @{start:.0f}s+{dur:.0f}s -> samples={n}")
     if n < sr * 5:
         return None
     x = np.frombuffer(raw[: n * 2], dtype=np.int16).astype(np.float32)
@@ -300,12 +380,17 @@ def _search(o_sigs: list, f_sigs: list, rate: float, a: float, f_start: float, o
     for ot, ft in zip(o_sigs, f_sigs):
         ft = _resample(ft, a)
         if len(ft) < len(ot) or ot.std() < 1e-6:
+            if abs(a - 1.0) < 1e-9:
+                log(f"_search skip: len(orig)={len(ot)} len(fan)={len(ft)} orig_std={float(ot.std()):.5f}")
             continue
         v = _ncc(ot, ft)
         acc = v if acc is None else (acc[: len(v)] + v[: len(acc)]) / 2.0
     if acc is None:
         return None
     idx, p1, p2 = _best_peak(acc, rate)
+    if idx < 0.5 * rate or idx > (len(acc) - 1) - 0.5 * rate:
+        log(f"_search a={a:.4f}: peak search-range ke kinare pe (idx={idx:.0f}/{len(acc)}) — reject")
+        return None
     fan_center = f_start + a * (idx / rate + dur / 2.0)
     return fan_center - (o_start + dur / 2.0), p1, p1 - p2
 
@@ -325,6 +410,8 @@ def _win(orig, fan, o_aidx, f_aidx, o_start, dur, lag_max, f_dur, a_list, use_vi
     if use_video:
         om, ob = video_signal(orig, o_start, dur)
         fm, fb = video_signal(fan, f0, fl)
+        if om is None or fm is None:
+            log(f"VIDEO signal missing: orig={'ok' if om is not None else 'NONE'} fan={'ok' if fm is not None else 'NONE'}")
         if om is not None and fm is not None:
             for a in a_list:
                 r = _search([om, ob], [fm, fb], FPS, a, f0, o_start, dur)
@@ -333,6 +420,8 @@ def _win(orig, fan, o_aidx, f_aidx, o_start, dur, lag_max, f_dur, a_list, use_vi
     if use_audio:
         oa = audio_signal(orig, o_aidx, o_start, dur)
         fa = audio_signal(fan, f_aidx, f0, fl)
+        if oa is None or fa is None:
+            log(f"AUDIO signal missing: orig={'ok' if oa is not None else 'NONE'} fan={'ok' if fa is not None else 'NONE'}")
         if oa is not None and fa is not None:
             for a in a_list:
                 r = _search([oa], [fa], ENV_RATE, a, f0, o_start, dur)
@@ -367,9 +456,14 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
     mid = starts[len(starts) // 2]
     if progress:
         progress("🔎 Step 1/3 — offset + speed farak dhundh raha hoon (video/audio match)...")
+    log(f"analyze: orig_dur={od:.1f}s fan_dur={fd:.1f}s win={win:.0f}s starts={[round(x) for x in starts]} "
+        f"has_video={has_ov} has_audio={has_oa} lag_max={lag_max}")
     cands = _win(orig, fan, orig_audio_idx, fan_audio_idx, mid, win, lag_max, fd, A_CANDIDATES, has_ov, has_oa)
     if not cands:
-        raise SyncError("Signal nahi bana (file padh nahi payi)")
+        raise SyncError("Signal nahi bana — ffmpeg se frames/audio nahi nikle (kaaran log file mein hai)")
+    log("step1 top candidates: " + "; ".join(
+        f"a={c[0]:.4f} lag={c[1]:+.2f}s score={c[2]:.2f} margin={c[3]:.2f} {c[4]}"
+        for c in sorted(cands, key=lambda c: -(c[2] + c[3]))[:4]))
 
     def _rank(c):                      # score + margin dono
         return c[2] + c[3]
@@ -400,17 +494,31 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
         else:
             results.append(max(ws, key=lambda w: w.margin))
     res.windows = results
+    for w in results:
+        log(f"window @{w.center:.0f}s: lag={w.lag:+.3f}s score={w.score:.2f} margin={w.margin:.2f} {w.method}")
     good = [w for w in results if w.score >= 0.30 and w.margin >= 0.08]
     if not good:
         raise SyncError("Dono file ka video/audio match nahi ho paya (alag footage ya bahut alag cut). "
                         "Manual offset ke saath try karo: /sync +2.5 ya /sync -1.2")
 
-    # outlier hatao (lag = fan_t - T; tempo ke saath lag badhta hai, isliye expected line se compare)
+    # FIX: alag-alag jagah ke offsets aapas mein MATCH karne chahiye (tempo ke hisaab se), warna galat sync upload hota tha
     pts = [(w.center, w.center + w.lag, w) for w in good]
-    exp_c = sorted(ft - a_sel * T for T, ft, _ in pts)[len(pts) // 2]
-    inl = [w for T, ft, w in pts if abs((ft - a_sel * T) - exp_c) < 1.0]
-    if not inl:
-        inl = [max(good, key=lambda w: w.margin)]
+    cs = [(ft - a_sel * T, w) for T, ft, w in pts]
+    best = []
+    for c0, _w0 in cs:
+        cl = [(c, w) for c, w in cs if abs(c - c0) < 0.5]
+        if len(cl) > len(best) or (len(cl) == len(best) and sum(w.score for _c, w in cl) > sum(w.score for _c, w in best)):
+            best = cl
+    need = 2 if len(results) >= 2 else 1
+    strong = any(w.score >= 0.55 and w.margin >= 0.20 for _c, w in best)
+    log(f"consensus: offsets={[round(c, 2) for c, _w in cs]} cluster={len(best)} need={need} strong={strong}")
+    if len(best) < need and not strong:
+        raise SyncError("Alag-alag jagah ka offset aapas mein match nahi hua ("
+                        + ", ".join(f"{c:+.2f}s" for c, _w in cs)
+                        + ") — fan-dub ka footage alag ho sakta hai / bahut cut hai. Manual: /sync +2.5 ya /sync -1.2")
+    if res.windows and all(w.method == "audio" for _c, w in best) and not strong and max(w.score for _c, w in best) < 0.40:
+        raise SyncError("Sirf kamzor audio-match mila (video match nahi hua) — bharosemand nahi. Manual offset try karo.")
+    inl = [w for _c, w in best]
     res.method = "+".join(sorted({w.method for w in inl}))
     res.confidence = float(sum(w.score for w in inl) / len(inl))
 
