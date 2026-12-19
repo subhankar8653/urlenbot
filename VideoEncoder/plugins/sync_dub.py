@@ -162,6 +162,15 @@ def _kb():
     ])
 
 
+def _sha1_file(path: str) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
 async def _download(bot: Client, replied: Message, status: Message):
     """Download + integrity check. Turbo/parallel download kabhi adhoori (zero-filled) file chhod de to sync ka
     'Signal nahi bana' aata tha — ab file ke 5 jagah decode check hota hai, kharab ho to single-connection se dobara."""
@@ -189,6 +198,10 @@ async def _download(bot: Client, replied: Message, status: Message):
         return path
     LOGGER.warning(f"[Sync] download adhoora/kharab ({detail}) — single-connection se dobara: {path}")
     await _say(status, "⚠️ <b>Download adhoora nikla</b> — safe tareeke se dobara download kar raha hoon...")
+    try:
+        sha1 = await asyncio.to_thread(_sha1_file, path)
+    except Exception:
+        sha1 = None
     try:
         os.remove(path)
     except OSError:
@@ -221,10 +234,27 @@ async def _download(bot: Client, replied: Message, status: Message):
         raise RuntimeError("Download dobara bhi fail hua — thodi der baad file phir bhejo")
     path2 = str(path2 or path)
     bad, detail = await _bad(path2)
-    if bad:
-        # Check galat (false alarm) bhi ho sakta hai — file rok ke user ko atkana theek nahi; aage badho, analyze() tolerant hai
-        LOGGER.error(f"[Sync] re-download ke baad bhi integrity check fail: {detail} — phir bhi aage badh raha hoon")
-        await _say(status, f"⚠️ File poori saaf nahi lag rahi ({detail}) — phir bhi sync try kar raha hoon...")
+    try:
+        sha2 = await asyncio.to_thread(_sha1_file, path2)
+    except Exception:
+        sha2 = None
+    same = bool(sha1 and sha2 and sha1 == sha2)
+    LOGGER.warning(f"[Sync] download#1 sha1={sha1} download#2 sha1={sha2} same={same} bad_after_redownload={bad} ({detail})")
+    if not bad:
+        LOGGER.warning("[Sync] pehla (turbo) download kharab tha, dobara wala theek — turbo downloader mein gadbad")
+        return path2
+    if same:
+        # Dono baar Telegram se bilkul wahi bytes aaye aur wo decode nahi hote => file Telegram par hi kharab hai
+        try:
+            os.remove(path2)
+        except OSError:
+            pass
+        raise RuntimeError(
+            "Ye fan-dub file Telegram par hi kharab hai — 2 baar alag tareeke se download ki, dono baar bilkul "
+            f"same kharab data aaya ({detail}). Sahi/poori file dobara upload karke bhejo "
+            "(jis tool/bot se banai, usse dobara export/upload karo).")
+    LOGGER.error(f"[Sync] dono download alag + dono kharab: {detail} — phir bhi aage badh raha hoon")
+    await _say(status, f"⚠️ File saaf nahi lag rahi ({detail}) — phir bhi sync try kar raha hoon...")
     return path2
 
 
