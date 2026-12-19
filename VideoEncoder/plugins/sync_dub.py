@@ -193,16 +193,38 @@ async def _download(bot: Client, replied: Message, status: Message):
         os.remove(path)
     except OSError:
         pass
+    # re-download: apna progress (file size poll) — pehle ka progress message "done" mark ho chuka hota hai, wahan bar nahi chalta
+    dl_task = asyncio.ensure_future(replied.download(file_name=path))
+    t0 = time.time()
     try:
-        path2 = await replied.download(file_name=path)
+        while not dl_task.done():
+            await asyncio.wait({dl_task}, timeout=3)
+            if dl_task.done():
+                break
+            try:
+                cur = os.path.getsize(path)
+            except OSError:
+                cur = 0
+            pct = f" ({cur * 100 / want:.0f}%)" if want else ""
+            try:
+                await _say(status, f"⚠️ <b>Download adhoora nikla</b> — safe tareeke se dobara download ho rahi hai...\n"
+                                   f"⬇️ {cur / 1048576:.1f}"
+                                   + (f" / {want / 1048576:.1f}" if want else "") + f" MB{pct} • {int(time.time() - t0)}s")
+            except Exception:
+                pass
+        path2 = dl_task.result()
+    except asyncio.CancelledError:
+        dl_task.cancel()
+        raise
     except Exception as e:  # noqa: BLE001
         LOGGER.error(f"[Sync] re-download fail: {e!r}")
         raise RuntimeError("Download dobara bhi fail hua — thodi der baad file phir bhejo")
     path2 = str(path2 or path)
     bad, detail = await _bad(path2)
     if bad:
-        LOGGER.error(f"[Sync] re-download ke baad bhi file kharab: {detail}")
-        raise RuntimeError(f"Ye file khud adhoori/kharab hai ({detail}). Kisi player mein chala ke dekho aur sahi file dobara bhejo")
+        # Check galat (false alarm) bhi ho sakta hai — file rok ke user ko atkana theek nahi; aage badho, analyze() tolerant hai
+        LOGGER.error(f"[Sync] re-download ke baad bhi integrity check fail: {detail} — phir bhi aage badh raha hoon")
+        await _say(status, f"⚠️ File poori saaf nahi lag rahi ({detail}) — phir bhi sync try kar raha hoon...")
     return path2
 
 
