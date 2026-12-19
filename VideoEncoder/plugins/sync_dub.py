@@ -1,0 +1,370 @@
+"""
+sync_dub.py — /sync : FAN DUB audio ko ORIGINAL video ke saath lip-sync karke mux karo
+
+Use:
+  1) Fan-dub wali video/audio file bot ko bhejo → us pe reply karke  /sync  likho
+       (optional:  /sync hindi   |  /sync english +0.3   — language tag aur extra manual shift)
+  2) Bot bolega "ab ORIGINAL file bhejo" → original file bhejo (ya original pe reply karke /sync)
+  3) Bot 2 button dega:
+        🎙 Sirf Fan Dub       → original ke saare audio hata ke sirf fan-dub audio (subtitles rahenge)
+        ➕ Original + Fan Dub → original audios + fan-dub (fan-dub DEFAULT track)
+  4) Bot offset + speed-farak (25fps PAL jaisa) khud nikalta hai, audio ko shift/tempo karke original
+     video+subtitles pe laga ke .mkv bana ke upload kar deta hai.
+
+Args:  /sync [language] [±seconds]
+   language : hindi / english / tamil / telugu / bengali / malayalam / kannada / japanese  (track ka naam/language)
+   ±seconds : sync ke baad bhi thoda aage-peeche lage to  +0.3 (audio der se) ya -0.2 (audio pehle)
+Cancel:  /sync cancel
+"""
+
+import asyncio
+import os
+import re
+import shutil
+import time
+
+from pyrogram import Client, ContinuePropagation, StopPropagation, filters
+from pyrogram.enums import ParseMode
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from .. import LOGGER, download_dir
+from ..utils import job_ctl
+from ..utils import audio_sync as AS
+from ..utils.database.add_user import AddUserToDatabase
+from ..utils.helper import check_chat
+
+_SYNC: dict = {}            # user_id -> session
+_TTL = 3600
+_LANGS = {
+    "hindi": ("hin", "Hindi"), "hin": ("hin", "Hindi"), "hi": ("hin", "Hindi"),
+    "english": ("eng", "English"), "eng": ("eng", "English"), "en": ("eng", "English"),
+    "tamil": ("tam", "Tamil"), "tam": ("tam", "Tamil"),
+    "telugu": ("tel", "Telugu"), "tel": ("tel", "Telugu"),
+    "bengali": ("ben", "Bengali"), "ben": ("ben", "Bengali"), "bangla": ("ben", "Bengali"),
+    "malayalam": ("mal", "Malayalam"), "mal": ("mal", "Malayalam"),
+    "kannada": ("kan", "Kannada"), "kan": ("kan", "Kannada"),
+    "japanese": ("jpn", "Japanese"), "jpn": ("jpn", "Japanese"),
+}
+_MEDIA_EXT = {".mkv", ".mp4", ".webm", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".mka", ".m4a", ".aac", ".ac3",
+              ".eac3", ".opus", ".ogg", ".flac", ".wav", ".mp3", ".dts", ".mp2"}
+
+
+# ───────────────────────── helpers ─────────────────────────
+def _cleanup(sess: dict):
+    for k in ("fan", "orig"):
+        p = sess.get(k)
+        if p:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except Exception:
+                pass
+    d = sess.get("workdir")
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _gc():
+    now = time.time()
+    for uid in [u for u, s in _SYNC.items() if now - s.get("ts", 0) > _TTL]:
+        _cleanup(_SYNC.pop(uid))
+
+
+def _is_media_msg(m: Message) -> bool:
+    if not m:
+        return False
+    if m.video or m.audio:
+        return True
+    if m.document:
+        name = (m.document.file_name or "").lower()
+        mt = (m.document.mime_type or "").lower()
+        return mt.startswith(("video/", "audio/")) or os.path.splitext(name)[1] in _MEDIA_EXT
+    return False
+
+
+def _parse_args(text: str) -> dict:
+    out = {"lang": "und", "lang_name": "", "shift": 0.0}
+    for tok in (text or "").split()[1:]:
+        t = tok.lower().strip()
+        if t in _LANGS:
+            out["lang"], out["lang_name"] = _LANGS[t]
+        elif re.fullmatch(r"[+-]\d+(?:\.\d+)?", t):
+            out["shift"] = float(t)
+    return out
+
+
+def _fmt_streams(info: dict) -> str:
+    a = ", ".join(f"{x['lang']}/{x['codec']}/{x['channels']}ch" for x in info["audio"]) or "—"
+    return f"🔊 {a} • 💬 subs: {info['sub']}"
+
+
+def _kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎙 Sirf Fan Dub", callback_data="snc:only"),
+         InlineKeyboardButton("➕ Original + Fan Dub", callback_data="snc:both")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="snc:cancel")],
+    ])
+
+
+async def _download(bot: Client, replied: Message, status: Message):
+    from .rename import _download_replied_file
+    return await _download_replied_file(bot, replied, status)
+
+
+# ───────────────────────── /sync ─────────────────────────
+@Client.on_message(filters.command("sync") & filters.private)
+async def sync_cmd(bot: Client, message: Message):
+    c = await check_chat(message, chat="Both")
+    if not c:
+        return
+    await AddUserToDatabase(bot, message)
+    uid = message.from_user.id
+    _gc()
+    args = _parse_args(message.text or "")
+    low = (message.text or "").lower().split()
+    sess = _SYNC.get(uid)
+
+    if len(low) > 1 and low[1] in ("cancel", "stop", "clear"):
+        if sess:
+            _cleanup(_SYNC.pop(uid, {}))
+        await message.reply("❌ Sync session cancel kar diya.")
+        return
+
+    replied = message.reply_to_message
+    if not _is_media_msg(replied):
+        if sess and sess.get("state") == "wait_orig":
+            await message.reply("⏳ Fan-dub file mil chuki hai. Ab <b>ORIGINAL</b> file bhejo (video).\n"
+                                "Cancel: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
+        else:
+            await message.reply(
+                "🎙 <b>Fan Dub Sync</b>\n\n"
+                "1️⃣ Fan-dub file bhejo → us pe reply karke <code>/sync</code>\n"
+                "2️⃣ Phir <b>original</b> file bhejo\n"
+                "3️⃣ Button se chuno: <b>Sirf Fan Dub</b> ya <b>Original + Fan Dub</b>\n\n"
+                "Optional: <code>/sync hindi</code> (language tag), <code>/sync +0.3</code> (extra shift)\n"
+                "Cancel: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
+        return
+
+    # Pehle se fan-dub wait mein hai aur ab doosri file pe reply => ye ORIGINAL hai
+    if sess and sess.get("state") == "wait_orig":
+        await _take_original(bot, message, replied, sess)
+        return
+
+    # Naya session: ye file FAN DUB hai
+    if sess:
+        _cleanup(_SYNC.pop(uid, {}))
+    status = await message.reply("<b>⬇️ Fan-dub file download ho rahi hai...</b>", parse_mode=ParseMode.HTML)
+    sess = {"state": "dl_fan", "ts": time.time(), "args": args, "fan": None, "orig": None,
+            "workdir": os.path.join(download_dir, f"sync_{uid}_{int(time.time())}")}
+    _SYNC[uid] = sess
+
+    async def _body(pm):
+        path = await _download(bot, replied, pm)
+        if not path:
+            await pm.edit("❌ Download fail hua (ya file type unsupported).")
+            _cleanup(_SYNC.pop(uid, {}))
+            return
+        sess["fan"], sess["state"], sess["ts"] = path, "wait_orig", time.time()
+        try:
+            fi = await job_ctl.run_in_thread(AS.probe, path)
+        except Exception as e:
+            await pm.edit(f"❌ Fan-dub file padh nahi payi: <code>{e}</code>", parse_mode=ParseMode.HTML)
+            _cleanup(_SYNC.pop(uid, {}))
+            return
+        if not fi["audio"]:
+            await pm.edit("❌ Is file mein koi <b>audio</b> track nahi mila.", parse_mode=ParseMode.HTML)
+            _cleanup(_SYNC.pop(uid, {}))
+            return
+        sess["fan_info"] = fi
+        extra = f"\n🌐 Language tag: <b>{args['lang_name']}</b>" if args["lang_name"] else ""
+        extra += f"\n⏱ Extra shift: <b>{args['shift']:+.2f}s</b>" if args["shift"] else ""
+        await pm.edit(
+            "✅ <b>Fan-dub file mil gayi</b>\n"
+            f"<code>{os.path.basename(path)}</code>\n"
+            f"{_fmt_streams(fi)} • ⏱ {fi['duration'] / 60:.1f} min{extra}\n\n"
+            "Ab <b>ORIGINAL</b> file bhejo (video — jisme subtitles / original audio hain).\n"
+            "<i>Cancel: /sync cancel</i>", parse_mode=ParseMode.HTML)
+
+    await job_ctl.run_cancelable(status, uid, "Sync (download)", _body)
+
+
+async def _take_original(bot: Client, message: Message, media: Message, sess: dict):
+    uid = message.from_user.id
+    sess["state"], sess["ts"] = "dl_orig", time.time()
+    status = await message.reply("<b>⬇️ Original file download ho rahi hai...</b>", parse_mode=ParseMode.HTML)
+
+    async def _body(pm):
+        path = await _download(bot, media, pm)
+        if not path:
+            await pm.edit("❌ Original download fail hua.")
+            sess["state"] = "wait_orig"
+            return
+        try:
+            oi = await job_ctl.run_in_thread(AS.probe, path)
+        except Exception as e:
+            await pm.edit(f"❌ Original file padh nahi payi: <code>{e}</code>", parse_mode=ParseMode.HTML)
+            sess["state"] = "wait_orig"
+            return
+        if not oi["video"]:
+            await pm.edit("❌ Original mein <b>video</b> nahi mila — video file bhejo.", parse_mode=ParseMode.HTML)
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            sess["state"] = "wait_orig"
+            return
+        sess["orig"], sess["orig_info"], sess["state"], sess["ts"] = path, oi, "choose", time.time()
+        sess["msg"] = pm
+        fi = sess["fan_info"]
+        warn = ""
+        if abs(fi["duration"] - oi["duration"]) > 60:
+            warn = (f"\n⚠️ Lambai alag hai: fan {fi['duration'] / 60:.1f} min vs original "
+                    f"{oi['duration'] / 60:.1f} min (sync phir bhi try hoga)")
+        await pm.edit(
+            "✅ <b>Dono file ready</b>\n\n"
+            f"🎙 Fan dub: {_fmt_streams(fi)} • {fi['duration'] / 60:.1f} min\n"
+            f"🎬 Original: {_fmt_streams(oi)} • {oi['duration'] / 60:.1f} min{warn}\n\n"
+            "Kya chahiye?\n"
+            "• <b>Sirf Fan Dub</b> — original ke audio hat jayenge (subtitles rahenge)\n"
+            "• <b>Original + Fan Dub</b> — dono, fan dub default",
+            parse_mode=ParseMode.HTML, reply_markup=_kb())
+
+    await job_ctl.run_cancelable(status, uid, "Sync (download)", _body)
+
+
+# Original file seedhe bhejne par (reply ke bina)
+@Client.on_message(filters.private & (filters.video | filters.document | filters.audio), group=-7)
+async def sync_original_input(bot: Client, message: Message):
+    if not message.from_user:
+        raise ContinuePropagation
+    sess = _SYNC.get(message.from_user.id)
+    if not sess or sess.get("state") != "wait_orig" or not _is_media_msg(message):
+        raise ContinuePropagation
+    await _take_original(bot, message, message, sess)
+    raise StopPropagation
+
+
+# ───────────────────────── buttons ─────────────────────────
+@Client.on_callback_query(filters.regex(r"^snc:"))
+async def sync_cb(bot: Client, cb: CallbackQuery):
+    uid = cb.from_user.id
+    sess = _SYNC.get(uid)
+    act = cb.data.split(":")[1]
+    if not sess or sess.get("state") != "choose":
+        await cb.answer("Session khatam ho chuka hai. /sync se dobara shuru karo.", show_alert=True)
+        return
+    if act == "cancel":
+        _cleanup(_SYNC.pop(uid, {}))
+        await cb.answer("Cancelled")
+        try:
+            await cb.message.edit("❌ Sync cancel kar diya.")
+        except Exception:
+            pass
+        return
+    mode = "only" if act == "only" else "both"
+    sess["state"] = "running"
+    await cb.answer("Sync shuru...")
+    status = cb.message
+    orig_msg = cb.message.reply_to_message or cb.message
+
+    async def _body(pm):
+        await _do_sync(bot, uid, sess, mode, pm, orig_msg)
+
+    try:
+        await job_ctl.run_cancelable(status, uid, "Sync", _body)
+    finally:
+        _cleanup(_SYNC.pop(uid, {}))
+
+
+async def _watch(status, prog: dict, stop: asyncio.Event):
+    last = None
+    while not stop.is_set():
+        txt = prog.get("text")
+        if txt and txt != last:
+            try:
+                await status.edit(txt, parse_mode=ParseMode.HTML)
+                last = txt
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(stop.wait(), 3)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_message: Message):
+    args = sess["args"]
+    fi, oi = sess["fan_info"], sess["orig_info"]
+    orig, fan = sess["orig"], sess["fan"]
+    os.makedirs(sess["workdir"], exist_ok=True)
+    prog = {"text": "<b>🔎 Sync check shuru...</b>"}
+    stop = asyncio.Event()
+    watcher = asyncio.ensure_future(_watch(status, prog, stop))
+    out_path = None
+    try:
+        # fan audio track: language arg match ho to wahi, warna pehla
+        f_idx = 0
+        if args["lang"] != "und":
+            for i, a in enumerate(fi["audio"]):
+                if a["lang"].startswith(args["lang"][:2]):
+                    f_idx = i
+                    break
+
+        def _prog(t):
+            prog["text"] = f"<b>{t}</b>"
+
+        res = await job_ctl.run_in_thread(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
+
+        title = f"Fan Dub ({args['lang_name']})" if args["lang_name"] else "Fan Dub"
+        stem = AS.sanitize_name(os.path.splitext(os.path.basename(orig))[0])
+        out_path = os.path.join(sess["workdir"], f"{stem} [{title}].mkv")
+        fa = fi["audio"][f_idx]
+        ch = 6 if fa["channels"] >= 6 else 2
+        cmd, shift = AS.mux_cmd(orig, fan, out_path, res, mode, args["shift"], oi, f_idx, args["lang"], title,
+                                "384k" if ch == 6 else "192k", ch, fa.get("sample_rate", 48000))
+        prog["text"] = "<b>🎛 Audio sync karke mux ho raha hai...</b>"
+        await job_ctl.run_in_thread(AS.run_mux, cmd)
+
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024 * 100:
+            raise AS.SyncError("Output file nahi bani")
+        oi2 = await job_ctl.run_in_thread(AS.probe, out_path)
+        if oi2["duration"] < oi["duration"] * 0.97:
+            res.warnings.append(f"Output chhota hai ({oi2['duration'] / 60:.1f} vs {oi['duration'] / 60:.1f} min)")
+
+        win_txt = "\n".join(f"  • {w.center / 60:.1f} min: {w.lag:+.3f}s ({w.method}, match {w.score:.2f})" for w in res.windows)
+        rep = (
+            f"✅ <b>Sync ho gaya</b>\n"
+            f"⏱ Offset: <b>{res.c:+.3f}s</b>"
+            + (f" • Speed: <b>{res.a:.5f}x</b>" if res.drift else "")
+            + (f" • Extra: <b>{args['shift']:+.2f}s</b>" if args["shift"] else "")
+            + f"\n🎯 Confidence: <b>{res.confidence:.2f}</b> ({res.method})\n{win_txt}"
+        )
+        if res.warnings:
+            rep += "\n⚠️ " + "\n⚠️ ".join(res.warnings)
+        rep += ("\n\n<i>Thoda aage-peeche lage to dobara /sync +0.2 ya /sync -0.2 try karo "
+                "(+ = audio der se, − = audio pehle).</i>")
+        prog["text"] = "<b>📤 Uploading...</b>"
+        from .rename import _upload_renamed_file
+        stop.set()
+        await watcher
+        await status.edit("<b>📤 Uploading...</b>", parse_mode=ParseMode.HTML)
+        await _upload_renamed_file(bot, out_path, os.path.basename(out_path), "mkv", uid, orig_message, status)
+        try:
+            await orig_message.reply(rep, parse_mode=ParseMode.HTML)
+        except Exception:
+            await bot.send_message(uid, rep, parse_mode=ParseMode.HTML)
+    except asyncio.CancelledError:
+        raise
+    except AS.SyncError as e:
+        stop.set()
+        await status.edit(f"❌ <b>Sync fail:</b> {e}", parse_mode=ParseMode.HTML)
+    except Exception as e:
+        LOGGER.error(f"[Sync] error: {e}", exc_info=True)
+        stop.set()
+        await status.edit(f"❌ Sync error: <code>{e}</code>", parse_mode=ParseMode.HTML)
+    finally:
+        stop.set()
+        try:
+            await watcher
+        except Exception:
+            pass
