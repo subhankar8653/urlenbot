@@ -18,10 +18,12 @@ Cancel:  /sync cancel
 """
 
 import asyncio
+import contextvars
 import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from pyrogram import Client, ContinuePropagation, StopPropagation, filters
 from pyrogram.enums import ParseMode
@@ -34,6 +36,35 @@ from ..utils.database.add_user import AddUserToDatabase
 from ..utils.helper import check_chat
 
 _SYNC: dict = {}            # user_id -> session
+# FIX: pehle bot ke SHARED thread-pool mein ffprobe/analysis chalta tha — auto-upload/Selenium jobs se pool bhara ho
+# to Sync "Finalizing" pe atka rehta tha. Ab apna alag pool (aur ffprobe async subprocess).
+_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sync")
+
+
+async def _bg(fn, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    job = job_ctl.CURRENT.get()
+
+    def _run():
+        AS.set_cancel((lambda: bool(job is not None and getattr(job, "cancelled", False))) if job is not None else None)
+        try:
+            return ctx.run(fn, *args, **kwargs)
+        finally:
+            AS.set_cancel(None)
+
+    return await loop.run_in_executor(_POOL, _run)
+
+
+async def _say(pm, text: str, **kw):
+    """Status edit — fail ho to bhi kabhi chup nahi (log + dobara try)."""
+    kw.setdefault("parse_mode", ParseMode.HTML)
+    try:
+        await pm.edit(text, **kw)
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" in str(e).upper():
+            return
+        LOGGER.warning(f"[Sync] status edit fail: {e!r}")
 _TTL = 3600
 _LANGS = {
     "hindi": ("hin", "Hindi"), "hin": ("hin", "Hindi"), "hi": ("hin", "Hindi"),
@@ -159,31 +190,34 @@ async def sync_cmd(bot: Client, message: Message):
     _SYNC[uid] = sess
 
     async def _body(pm):
-        path = await _download(bot, replied, pm)
-        if not path:
-            await pm.edit("❌ Download fail hua (ya file type unsupported).")
-            _cleanup(_SYNC.pop(uid, {}))
-            return
-        sess["fan"], sess["state"], sess["ts"] = path, "wait_orig", time.time()
         try:
-            fi = await job_ctl.run_in_thread(AS.probe, path)
+            path = await _download(bot, replied, pm)
+            if not path:
+                await _say(pm, "❌ Download fail hua (ya file type unsupported).")
+                _cleanup(_SYNC.pop(uid, {}))
+                return
+            sess["fan"], sess["ts"] = path, time.time()
+            await _say(pm, "✅ <b>Download complete</b>\n🔍 File check ho rahi hai (audio tracks / length)...")
+            fi = await AS.aprobe(path)
+            if not fi["audio"]:
+                await _say(pm, "❌ Is file mein koi <b>audio</b> track nahi mila.")
+                _cleanup(_SYNC.pop(uid, {}))
+                return
+            sess["fan_info"], sess["state"] = fi, "wait_orig"
+            extra = f"\n🌐 Language tag: <b>{args['lang_name']}</b>" if args["lang_name"] else ""
+            extra += f"\n⏱ Extra shift: <b>{args['shift']:+.2f}s</b>" if args["shift"] else ""
+            await _say(pm,
+                "✅ <b>Fan-dub file mil gayi</b>\n"
+                f"<code>{os.path.basename(path)}</code>\n"
+                f"{_fmt_streams(fi)} • ⏱ {fi['duration'] / 60:.1f} min{extra}\n\n"
+                "Ab <b>ORIGINAL</b> file bhejo (video — jisme subtitles / original audio hain).\n"
+                "<i>Cancel: /sync cancel</i>")
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            await pm.edit(f"❌ Fan-dub file padh nahi payi: <code>{e}</code>", parse_mode=ParseMode.HTML)
+            LOGGER.error(f"[Sync] fan step error: {e}", exc_info=True)
+            await _say(pm, f"❌ Fan-dub file ka step fail: <code>{e}</code>")
             _cleanup(_SYNC.pop(uid, {}))
-            return
-        if not fi["audio"]:
-            await pm.edit("❌ Is file mein koi <b>audio</b> track nahi mila.", parse_mode=ParseMode.HTML)
-            _cleanup(_SYNC.pop(uid, {}))
-            return
-        sess["fan_info"] = fi
-        extra = f"\n🌐 Language tag: <b>{args['lang_name']}</b>" if args["lang_name"] else ""
-        extra += f"\n⏱ Extra shift: <b>{args['shift']:+.2f}s</b>" if args["shift"] else ""
-        await pm.edit(
-            "✅ <b>Fan-dub file mil gayi</b>\n"
-            f"<code>{os.path.basename(path)}</code>\n"
-            f"{_fmt_streams(fi)} • ⏱ {fi['duration'] / 60:.1f} min{extra}\n\n"
-            "Ab <b>ORIGINAL</b> file bhejo (video — jisme subtitles / original audio hain).\n"
-            "<i>Cancel: /sync cancel</i>", parse_mode=ParseMode.HTML)
 
     await job_ctl.run_cancelable(status, uid, "Sync (download)", _body)
 
@@ -194,40 +228,44 @@ async def _take_original(bot: Client, message: Message, media: Message, sess: di
     status = await message.reply("<b>⬇️ Original file download ho rahi hai...</b>", parse_mode=ParseMode.HTML)
 
     async def _body(pm):
-        path = await _download(bot, media, pm)
-        if not path:
-            await pm.edit("❌ Original download fail hua.")
-            sess["state"] = "wait_orig"
-            return
         try:
-            oi = await job_ctl.run_in_thread(AS.probe, path)
+            path = await _download(bot, media, pm)
+            if not path:
+                await _say(pm, "❌ Original download fail hua.")
+                sess["state"] = "wait_orig"
+                return
+            # download ka 100% "Finalizing" message turant badlo — user ko dikhe ki agla step chal raha hai
+            await _say(pm, "✅ <b>Original download complete</b>\n🔍 File check ho rahi hai (video / audio / subtitles)...")
+            oi = await AS.aprobe(path)
+            if not oi["video"]:
+                await _say(pm, "❌ Original mein <b>video</b> nahi mila — video file bhejo.")
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                sess["state"] = "wait_orig"
+                return
+            sess["orig"], sess["orig_info"], sess["state"], sess["ts"] = path, oi, "choose", time.time()
+            sess["msg"] = pm
+            fi = sess["fan_info"]
+            warn = ""
+            if abs(fi["duration"] - oi["duration"]) > 60:
+                warn = (f"\n⚠️ Lambai alag hai: fan {fi['duration'] / 60:.1f} min vs original "
+                        f"{oi['duration'] / 60:.1f} min (sync phir bhi try hoga)")
+            await _say(pm,
+                "✅ <b>Dono file ready</b>\n\n"
+                f"🎙 Fan dub: {_fmt_streams(fi)} • {fi['duration'] / 60:.1f} min\n"
+                f"🎬 Original: {_fmt_streams(oi)} • {oi['duration'] / 60:.1f} min{warn}\n\n"
+                "Kya chahiye?\n"
+                "• <b>Sirf Fan Dub</b> — original ke audio hat jayenge (subtitles rahenge)\n"
+                "• <b>Original + Fan Dub</b> — dono, fan dub default",
+                reply_markup=_kb())
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            await pm.edit(f"❌ Original file padh nahi payi: <code>{e}</code>", parse_mode=ParseMode.HTML)
+            LOGGER.error(f"[Sync] original step error: {e}", exc_info=True)
             sess["state"] = "wait_orig"
-            return
-        if not oi["video"]:
-            await pm.edit("❌ Original mein <b>video</b> nahi mila — video file bhejo.", parse_mode=ParseMode.HTML)
-            try:
-                os.remove(path)
-            except Exception:
-                pass
-            sess["state"] = "wait_orig"
-            return
-        sess["orig"], sess["orig_info"], sess["state"], sess["ts"] = path, oi, "choose", time.time()
-        sess["msg"] = pm
-        fi = sess["fan_info"]
-        warn = ""
-        if abs(fi["duration"] - oi["duration"]) > 60:
-            warn = (f"\n⚠️ Lambai alag hai: fan {fi['duration'] / 60:.1f} min vs original "
-                    f"{oi['duration'] / 60:.1f} min (sync phir bhi try hoga)")
-        await pm.edit(
-            "✅ <b>Dono file ready</b>\n\n"
-            f"🎙 Fan dub: {_fmt_streams(fi)} • {fi['duration'] / 60:.1f} min\n"
-            f"🎬 Original: {_fmt_streams(oi)} • {oi['duration'] / 60:.1f} min{warn}\n\n"
-            "Kya chahiye?\n"
-            "• <b>Sirf Fan Dub</b> — original ke audio hat jayenge (subtitles rahenge)\n"
-            "• <b>Original + Fan Dub</b> — dono, fan dub default",
-            parse_mode=ParseMode.HTML, reply_markup=_kb())
+            await _say(pm, f"❌ Original file ka step fail: <code>{e}</code>\n<i>Dobara original bhejo.</i>")
 
     await job_ctl.run_cancelable(status, uid, "Sync (download)", _body)
 
@@ -277,15 +315,16 @@ async def sync_cb(bot: Client, cb: CallbackQuery):
 
 
 async def _watch(status, prog: dict, stop: asyncio.Event):
-    last = None
+    """Status har 3s update — step + kitna time ho gaya (taaki dikhe ki kuch atka nahi)."""
+    t0, last = time.time(), None
     while not stop.is_set():
         txt = prog.get("text")
-        if txt and txt != last:
-            try:
-                await status.edit(txt, parse_mode=ParseMode.HTML)
-                last = txt
-            except Exception:
-                pass
+        if txt:
+            el = int(time.time() - t0)
+            full = f"{txt}\n⏱ {el // 60}:{el % 60:02d}"
+            if full != last:
+                await _say(status, full)
+                last = full
         try:
             await asyncio.wait_for(stop.wait(), 3)
         except asyncio.TimeoutError:
@@ -297,7 +336,7 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
     fi, oi = sess["fan_info"], sess["orig_info"]
     orig, fan = sess["orig"], sess["fan"]
     os.makedirs(sess["workdir"], exist_ok=True)
-    prog = {"text": "<b>🔎 Sync check shuru...</b>"}
+    prog = {"text": "<b>🔎 Sync shuru ho gaya...</b>"}
     stop = asyncio.Event()
     watcher = asyncio.ensure_future(_watch(status, prog, stop))
     out_path = None
@@ -313,7 +352,7 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         def _prog(t):
             prog["text"] = f"<b>{t}</b>"
 
-        res = await job_ctl.run_in_thread(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
+        res = await _bg(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
 
         title = f"Fan Dub ({args['lang_name']})" if args["lang_name"] else "Fan Dub"
         stem = AS.sanitize_name(os.path.splitext(os.path.basename(orig))[0])
@@ -322,12 +361,16 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         ch = 6 if fa["channels"] >= 6 else 2
         cmd, shift = AS.mux_cmd(orig, fan, out_path, res, mode, args["shift"], oi, f_idx, args["lang"], title,
                                 "384k" if ch == 6 else "192k", ch, fa.get("sample_rate", 48000))
-        prog["text"] = "<b>🎛 Audio sync karke mux ho raha hai...</b>"
-        await job_ctl.run_in_thread(AS.run_mux, cmd)
+        prog["text"] = f"<b>🎛 Step 3/3 — audio sync karke mux ho raha hai (offset {res.c:+.2f}s)...</b>"
+
+        def _mux_prog(pct):
+            prog["text"] = f"<b>🎛 Step 3/3 — mux {pct}%</b>"
+
+        await _bg(AS.run_mux, cmd, 3600, oi["duration"], _mux_prog)
 
         if not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024 * 100:
             raise AS.SyncError("Output file nahi bani")
-        oi2 = await job_ctl.run_in_thread(AS.probe, out_path)
+        oi2 = await AS.aprobe(out_path)
         if oi2["duration"] < oi["duration"] * 0.97:
             res.warnings.append(f"Output chhota hai ({oi2['duration'] / 60:.1f} vs {oi['duration'] / 60:.1f} min)")
 

@@ -17,12 +17,15 @@ Offset kaise nikalta hai (dub ki awaaz alag hoti hai, isliye awaaz pe bharosa na
 Sab numpy se (poster_engine ke liye numpy pehle se requirements mein hai).
 """
 
+import asyncio
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -36,6 +39,83 @@ class SyncError(Exception):
     pass
 
 
+# ───────────── cancel hook (thread-local): bot ka ❌ Cancel ffmpeg ko bhi rok de ─────────────
+_TL = threading.local()
+
+
+def set_cancel(fn):
+    """fn() -> True ho to chalta hua kaam ruk jaye (SyncError 'Cancelled')."""
+    _TL.cancel = fn
+
+
+def _check_cancel():
+    fn = getattr(_TL, "cancel", None)
+    if fn is not None and fn():
+        raise SyncError("Cancelled")
+
+
+def _popen_wait(cmd, stdout=None, stderr=None, stdin_data=None, timeout=3600, on_line=None):
+    """Popen + har 0.5s cancel check. Return (returncode, stdout_bytes, stderr_bytes)."""
+    p = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, stdin=subprocess.PIPE if stdin_data else subprocess.DEVNULL)
+    out_chunks, err_chunks = [], []
+    t0 = time.time()
+
+    def _pump(pipe, sink):
+        try:
+            for chunk in iter(lambda: pipe.read(65536), b""):
+                sink.append(chunk)
+        except Exception:
+            pass
+
+    threads = []
+    if p.stdout is not None:
+        threads.append(threading.Thread(target=_pump, args=(p.stdout, out_chunks), daemon=True))
+    if p.stderr is not None:
+        threads.append(threading.Thread(target=_pump, args=(p.stderr, err_chunks), daemon=True))
+    for th in threads:
+        th.start()
+    if stdin_data:
+        try:
+            p.stdin.write(stdin_data)
+            p.stdin.close()
+        except Exception:
+            pass
+    try:
+        while p.poll() is None:
+            try:
+                _check_cancel()
+            except SyncError:
+                p.kill()
+                raise
+            if time.time() - t0 > timeout:
+                p.kill()
+                raise SyncError("ffmpeg timeout")
+            if on_line:
+                on_line(out_chunks)
+            time.sleep(0.4)
+    finally:
+        for th in threads:
+            th.join(timeout=2)
+    return p.returncode, b"".join(out_chunks), b"".join(err_chunks)
+
+
+async def aprobe(path: str, timeout: int = 60) -> dict:
+    """probe() ka ASYNC roop — thread-pool use nahi karta (pool bhara ho to bhi turant chalta hai)."""
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffprobe, "-v", "error", "-show_entries",
+            "stream=index,codec_type,codec_name,channels,sample_rate,duration,r_frame_rate,width,height:"
+            "stream_tags=language,title:format=duration", "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        raise SyncError("ffprobe timeout — file padhne mein bahut der lagi")
+    except FileNotFoundError:
+        raise SyncError("ffprobe install nahi hai")
+    return _parse_probe(out.decode("utf-8", "ignore"))
+
+
 # ───────────────────────── ffprobe ─────────────────────────
 def probe(path: str) -> dict:
     ffprobe = shutil.which("ffprobe") or "ffprobe"
@@ -46,8 +126,12 @@ def probe(path: str) -> dict:
          "-of", "json", str(path)],
         capture_output=True, text=True, timeout=90,
     )
+    return _parse_probe(out.stdout)
+
+
+def _parse_probe(text: str) -> dict:
     try:
-        data = json.loads(out.stdout or "{}")
+        data = json.loads(text or "{}")
     except Exception as e:
         raise SyncError(f"ffprobe fail: {e}")
     info = {"duration": 0.0, "audio": [], "video": [], "sub": 0}
@@ -89,8 +173,8 @@ def _np():
 
 
 def _run_raw(cmd: list, timeout: int = 600) -> bytes:
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
-    return p.stdout or b""
+    _rc, out, _err = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    return out or b""
 
 
 def video_signal(path: str, start: float, dur: float):
@@ -282,7 +366,7 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
     # ── Step 1: beech ke window pe saare tempo candidates aazmao ──
     mid = starts[len(starts) // 2]
     if progress:
-        progress("🔎 Sync check — offset + speed farak dhundh raha hoon...")
+        progress("🔎 Step 1/3 — offset + speed farak dhundh raha hoon (video/audio match)...")
     cands = _win(orig, fan, orig_audio_idx, fan_audio_idx, mid, win, lag_max, fd, A_CANDIDATES, has_ov, has_oa)
     if not cands:
         raise SyncError("Signal nahi bana (file padh nahi payi)")
@@ -300,8 +384,9 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
     # ── Step 2: teeno windows is tempo ke saath ──
     results: list[WinResult] = []
     for n, s0 in enumerate(starts, 1):
+        _check_cancel()
         if progress:
-            progress(f"🔎 Sync check {n}/{len(starts)} ({s0 / 60:.1f} min ke aas-paas)...")
+            progress(f"🔎 Step 2/3 — jagah {n}/{len(starts)} check ({s0 / 60:.1f} min ke aas-paas)...")
         cand = _win(orig, fan, orig_audio_idx, fan_audio_idx, s0, win, lag_max, fd, a_list, has_ov, has_oa)
         if not cand:
             continue
@@ -435,10 +520,34 @@ def mux_cmd(orig: str, fan: str, out: str, res: SyncResult, mode: str, manual_sh
     return cmd, shift
 
 
-def run_mux(cmd: list, timeout: int = 3600) -> None:
-    p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
-    if p.returncode != 0:
-        raise SyncError("ffmpeg mux fail: " + (p.stderr or b"").decode("utf-8", "ignore")[-400:])
+def run_mux(cmd: list, timeout: int = 3600, duration: float = 0.0, progress=None) -> None:
+    """ffmpeg mux. progress(percent_int) optional; ❌ Cancel (set_cancel) pe ffmpeg kill."""
+    cmd = list(cmd)
+    # ffmpeg ke aakhri arg (output) se pehle -progress daalo
+    cmd[1:1] = ["-progress", "pipe:1", "-nostats"]
+
+    last = {"pct": -1}
+
+    def _on(chunks):
+        if progress is None or duration <= 0 or not chunks:
+            return
+        txt = chunks[-1].decode("utf-8", "ignore")
+        m = None
+        for m in re.finditer(r"out_time_(?:us|ms)=(\d+)", txt):
+            pass
+        if m:
+            sec = int(m.group(1)) / 1_000_000.0
+            pct = max(0, min(99, int(sec / duration * 100)))
+            if pct != last["pct"]:
+                last["pct"] = pct
+                try:
+                    progress(pct)
+                except Exception:
+                    pass
+
+    rc, _out, err = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, on_line=_on)
+    if rc != 0:
+        raise SyncError("ffmpeg mux fail: " + (err or b"").decode("utf-8", "ignore")[-400:])
 
 
 def sanitize_name(name: str) -> str:
