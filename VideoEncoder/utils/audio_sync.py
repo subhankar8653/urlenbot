@@ -109,10 +109,13 @@ def _popen_wait(cmd, stdout=None, stderr=None, stdin_data=None, timeout=3600, on
     out_chunks, err_chunks = [], []
     t0 = time.time()
 
-    def _pump(pipe, sink):
+    def _pump(pipe, sink, cap=None):
         try:
+            _kept = 0
             for chunk in iter(lambda: pipe.read(65536), b""):
-                sink.append(chunk)
+                if cap is None or _kept < cap:   # stderr corrupt file par bahut bada ho sakta hai — sirf 1MB rakho, baaki drain
+                    sink.append(chunk)
+                    _kept += len(chunk)
         except Exception:
             pass
 
@@ -120,7 +123,7 @@ def _popen_wait(cmd, stdout=None, stderr=None, stdin_data=None, timeout=3600, on
     if p.stdout is not None:
         threads.append(threading.Thread(target=_pump, args=(p.stdout, out_chunks), daemon=True))
     if p.stderr is not None:
-        threads.append(threading.Thread(target=_pump, args=(p.stderr, err_chunks), daemon=True))
+        threads.append(threading.Thread(target=_pump, args=(p.stderr, err_chunks, 1_000_000), daemon=True))
     for th in threads:
         th.start()
     if stdin_data:
@@ -228,8 +231,100 @@ def _np():
 
 
 def _run_raw(cmd: list, timeout: int = 600) -> bytes:
-    _rc, out, _err = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    _rc, out, _err = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     return out or b""
+
+
+# ───────────── corrupt / adhoori file ke liye: tolerant decode + auto-repair ─────────────
+# Telegram se aayi fan file kabhi-kabhi adhoori / beech mein toot-phooti hoti hai: ffmpeg rc=69 ("error rate
+# exceeds") deta hai aur 0 frames. In flags se ffmpeg kharab packets chhod ke aage badhta hai.
+_TOL_IN = ["-err_detect", "ignore_err", "-fflags", "+discardcorrupt+genpts"]
+_TOL_GLOBAL = ["-max_error_rate", "1.0"]
+_TMP_FILES: list = []
+_REPAIRED: dict = {}
+
+
+def _repair(path: str):
+    """File ko stream-copy se naye container (mkv) mein dobara likho — toote index / kharab mp4 structure theek ho jaate
+    hain aur jo data padha ja sakta hai wahi bachta hai. Return naya path ya None."""
+    path = str(path)
+    if path in _REPAIRED:
+        return _REPAIRED[path]
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    out = path + ".repaired.mkv"
+    cmd = [ff, "-nostdin", "-v", "error", *_TOL_GLOBAL, *_TOL_IN, "-i", path,
+           "-map", "0:v:0?", "-map", "0:a?", "-c", "copy", "-sn", "-dn", "-y", out]
+    res = None
+    try:
+        rc, _o, _e = _popen_wait(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+        if os.path.isfile(out) and os.path.getsize(out) > 1_000_000:
+            _TMP_FILES.append(out)
+            res = out
+            log(f"repair: {os.path.basename(path)} -> {os.path.basename(out)} ({os.path.getsize(out) / 1048576:.1f}MB, rc={rc})")
+        else:
+            log(f"repair: fail rc={rc} (output nahi bana / bahut chhota)")
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+    except SyncError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(f"repair: exception {e!r}")
+    _REPAIRED[path] = res
+    return res
+
+
+def cleanup_temp():
+    for f in _TMP_FILES:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    _TMP_FILES.clear()
+    _REPAIRED.clear()
+
+
+def integrity(path: str, probes=(0.05, 0.25, 0.5, 0.75, 0.92), seg: float = 6.0):
+    """Download poora aaya ya nahi — file ke 5 jagah chhota audio (ya video) tukda strict decode karke dekho.
+    Return (good, total, detail). Adhoori / zero-filled (sparse) download mein beech ke tukde decode nahi hote."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    info = probe(path)
+    dur = info.get("duration") or 0.0
+    if dur < 30:
+        return 0, 0, "duration nahi mili"
+    use_audio = bool(info["audio"])
+    good = 0
+    for f in probes:
+        _check_cancel()
+        t0 = max(0.0, min(dur * f, dur - seg - 1))
+        if use_audio:
+            cmd = [ff, "-nostdin", "-v", "error", "-ss", f"{t0:.2f}", "-t", f"{seg:.1f}", "-i", str(path),
+                   "-map", "0:a:0", "-vn", "-sn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+            _rc, out, _e = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            ok = len(out) // 2 >= 8000 * seg * 0.8 and _rc == 0
+        else:
+            cmd = [ff, "-nostdin", "-v", "error", "-ss", f"{t0:.2f}", "-t", f"{seg:.1f}", "-i", str(path),
+                   "-map", "0:v:0", "-an", "-sn", "-vf", "fps=2,scale=16:16,format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+            _rc, out, _e = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            ok = len(out) >= 256 * 2 * seg * 0.6 and _rc == 0
+        good += 1 if ok else 0
+    return good, len(probes), f"{good}/{len(probes)} jagah decode ok (duration {dur:.0f}s)"
+
+
+def _diagnose(path: str):
+    """Sab fail hone par log mein file ki halat likho (kitna decode hota hai)."""
+    try:
+        ff = shutil.which("ffmpeg") or "ffmpeg"
+        rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0?", "-vn", "-f", "null", "-"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=240)
+        lines = (e or b"").decode("utf-8", "ignore").splitlines()
+        log(f"diagnose {os.path.basename(str(path))}: audio full-decode rc={rc}, error lines={len(lines)}"
+            + ("\n      " + "\n      ".join(lines[:6]) if lines else ""))
+    except SyncError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log(f"diagnose exception {e!r}")
 
 
 def _frames_to_sig(raw: bytes):
@@ -249,29 +344,52 @@ def _frames_to_sig(raw: bytes):
 
 def video_signal(path: str, start: float, dur: float):
     """(motion, bright_change) — dono float32 arrays, FPS Hz. Khaali ho to (None, None).
-    3 tareeke (pehla fail ho to agla): exact timestamps → simple seek → poori decode."""
+    Tareeke (pehla chale to aage nahi): strict exact-ts → strict simple-seek → tolerant (kharab packets skip) →
+    auto-repaired copy."""
     ff = shutil.which("ffmpeg") or "ffmpeg"
     st = max(0.0, start)
-    vf = f"scale=32:18:flags=area,format=gray"
+    vf = "scale=32:18:flags=area,format=gray"
     tail = ["-an", "-sn", "-dn", "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
-    attempts = [
-        ("exact-ts", [ff, "-nostdin", "-v", "error", "-copyts", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(path)]
-         + tail[:5] + ["-vf", f"fps=fps={FPS}:start_time={st:.3f}:round=near,{vf}"] + tail[5:]),
-        ("simple-seek", [ff, "-nostdin", "-v", "error", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(path)]
-         + tail[:5] + ["-vf", f"fps={FPS},{vf}"] + tail[5:]),
-        ("full-decode", [ff, "-nostdin", "-v", "error", "-i", str(path), "-ss", f"{st:.3f}", "-t", f"{dur:.3f}"]
-         + tail[:5] + ["-vf", f"fps={FPS},{vf}"] + tail[5:]),
-    ]
-    for name, cmd in attempts:
-        if name == "full-decode" and st > 900:
-            continue                                  # bahut door ka window — poori decode bahut slow
-        raw = _run_raw(cmd)
+
+    def _cmd(p, mode, tol):
+        pre = [ff, "-nostdin", "-v", "error"] + (_TOL_GLOBAL if tol else [])
+        inp = (_TOL_IN if tol else [])
+        if mode == "exact-ts":
+            return (pre + inp + ["-copyts", "-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(p)] + tail[:5]
+                    + ["-vf", f"fps=fps={FPS}:start_time={st:.3f}:round=near,{vf}"] + tail[5:])
+        if mode == "simple-seek":
+            return (pre + inp + ["-ss", f"{st:.3f}", "-t", f"{dur:.3f}", "-i", str(p)] + tail[:5]
+                    + ["-vf", f"fps={FPS},{vf}"] + tail[5:])
+        return (pre + inp + ["-i", str(p), "-ss", f"{st:.3f}", "-t", f"{dur:.3f}"] + tail[:5]
+                + ["-vf", f"fps={FPS},{vf}"] + tail[5:])
+
+    attempts = [("exact-ts", path, False), ("simple-seek", path, False),
+                ("exact-ts", path, True), ("simple-seek", path, True)]
+    if st <= 2400:
+        attempts.append(("full-decode", path, True))
+
+    def _try(name, p, tol):
+        raw = _run_raw(_cmd(p, name, tol))
         m, b, n = _frames_to_sig(raw)
-        np = _np()
         std = float(m.std()) if m is not None else -1.0
-        log(f"video_signal[{name}] {os.path.basename(str(path))} @{st:.0f}s+{dur:.0f}s -> frames={n} bytes={len(raw)} motion_std={std:.3f}")
+        log(f"video_signal[{name}{'+tolerant' if tol else ''}] {os.path.basename(str(p))} @{st:.0f}s+{dur:.0f}s "
+            f"-> frames={n} bytes={len(raw)} motion_std={std:.3f}")
         if m is not None and std > 1e-3:
             return m, b
+        return None
+
+    for name, p, tol in attempts:
+        r = _try(name, p, tol)
+        if r:
+            return r
+    fixed = _repair(path)                                  # sab fail — file ko repair-remux karke dekho
+    if fixed:
+        for name, tol in (("simple-seek", True), ("full-decode", True)):
+            if name == "full-decode" and st > 2400:
+                continue
+            r = _try(name, fixed, tol)
+            if r:
+                return r
     return None, None
 
 
@@ -281,11 +399,27 @@ def audio_signal(path: str, audio_idx: int, start: float, dur: float):
     ff = shutil.which("ffmpeg") or "ffmpeg"
     sr = 8000
     raw = b""
-    for idx in ((audio_idx, 0) if audio_idx else (0,)):
-        raw = _run_raw([ff, "-nostdin", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-t", f"{dur:.3f}", "-i", str(path),
-                        "-map", f"0:a:{idx}", "-vn", "-sn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
+
+    def _get(p, idx, tol):
+        return _run_raw([ff, "-nostdin", "-v", "error"] + (_TOL_GLOBAL + _TOL_IN if tol else [])
+                        + ["-ss", f"{max(0.0, start):.3f}", "-t", f"{dur:.3f}", "-i", str(p),
+                           "-map", f"0:a:{idx}", "-vn", "-sn", "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"])
+
+    idxs = (audio_idx, 0) if audio_idx else (0,)
+    for tol in (False, True):
+        for idx in idxs:
+            raw = _get(path, idx, tol)
+            if len(raw) // 2 >= sr * 5:
+                break
         if len(raw) // 2 >= sr * 5:
             break
+    if len(raw) // 2 < sr * 5:
+        fixed = _repair(path)
+        if fixed:
+            for idx in idxs:
+                raw = _get(fixed, idx, True)
+                if len(raw) // 2 >= sr * 5:
+                    break
     n = len(raw) // 2
     log(f"audio_signal {os.path.basename(str(path))} @{start:.0f}s+{dur:.0f}s -> samples={n}")
     if n < sr * 5:
@@ -433,6 +567,14 @@ def _win(orig, fan, o_aidx, f_aidx, o_start, dur, lag_max, f_dur, a_list, use_vi
 def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0,
             lag_max: float = DEFAULT_LAG_MAX, progress=None) -> SyncResult:
     """Offset + drift nikalo. progress(text) optional (thread se bulaya jaata hai)."""
+    try:
+        return _analyze(orig, fan, orig_audio_idx, fan_audio_idx, lag_max, progress)
+    finally:
+        cleanup_temp()                    # auto-repair ki temp files hatao
+
+
+def _analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0,
+             lag_max: float = DEFAULT_LAG_MAX, progress=None) -> SyncResult:
     res = SyncResult()
     oi, fi = probe(orig), probe(fan)
     od, fd = oi["duration"], fi["duration"]
@@ -458,9 +600,19 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
         progress("🔎 Step 1/3 — offset + speed farak dhundh raha hoon (video/audio match)...")
     log(f"analyze: orig_dur={od:.1f}s fan_dur={fd:.1f}s win={win:.0f}s starts={[round(x) for x in starts]} "
         f"has_video={has_ov} has_audio={has_oa} lag_max={lag_max}")
-    cands = _win(orig, fan, orig_audio_idx, fan_audio_idx, mid, win, lag_max, fd, A_CANDIDATES, has_ov, has_oa)
+    cands = []
+    _order = [mid] + [x for x in starts if x != mid]      # beech wala fail ho to doosri jagah (fan file adhoori ho sakti hai)
+    for _n, _s in enumerate(_order):
+        _check_cancel()
+        cands = _win(orig, fan, orig_audio_idx, fan_audio_idx, _s, win, lag_max, fd, A_CANDIDATES, has_ov, has_oa)
+        if cands:
+            if _n:
+                log(f"step1: beech ka window fail tha, window @{_s:.0f}s se signal mila")
+            break
     if not cands:
-        raise SyncError("Signal nahi bana — ffmpeg se frames/audio nahi nikle (kaaran log file mein hai)")
+        _diagnose(fan)
+        raise SyncError("Signal nahi bana — fan-dub file ka video/audio decode nahi ho raha (file adhoori / kharab download "
+                        "lag rahi hai). Fan file dobara bhejo (ya kisi aur player se chala ke check karo). Detail log file mein hai.")
     log("step1 top candidates: " + "; ".join(
         f"a={c[0]:.4f} lag={c[1]:+.2f}s score={c[2]:.2f} margin={c[3]:.2f} {c[4]}"
         for c in sorted(cands, key=lambda c: -(c[2] + c[3]))[:4]))

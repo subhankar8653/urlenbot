@@ -163,8 +163,47 @@ def _kb():
 
 
 async def _download(bot: Client, replied: Message, status: Message):
+    """Download + integrity check. Turbo/parallel download kabhi adhoori (zero-filled) file chhod de to sync ka
+    'Signal nahi bana' aata tha — ab file ke 5 jagah decode check hota hai, kharab ho to single-connection se dobara."""
     from .rename import _download_replied_file
-    return await _download_replied_file(bot, replied, status)
+    path = await _download_replied_file(bot, replied, status)
+    if not path:
+        return path
+    media = replied.video or replied.audio or replied.document
+    want = int(getattr(media, "file_size", 0) or 0)
+
+    async def _bad(p):
+        try:
+            if want and os.path.getsize(p) != want:
+                return True, f"size {os.path.getsize(p)} != {want}"
+            good, total, detail = await asyncio.to_thread(AS.integrity, p)
+            return (total > 0 and good < max(1, total - 1)), detail
+        except AS.SyncError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            LOGGER.warning(f"[Sync] integrity check skip: {e!r}")
+            return False, "skip"
+
+    bad, detail = await _bad(path)
+    if not bad:
+        return path
+    LOGGER.warning(f"[Sync] download adhoora/kharab ({detail}) — single-connection se dobara: {path}")
+    await _say(status, "⚠️ <b>Download adhoora nikla</b> — safe tareeke se dobara download kar raha hoon...")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    try:
+        path2 = await replied.download(file_name=path)
+    except Exception as e:  # noqa: BLE001
+        LOGGER.error(f"[Sync] re-download fail: {e!r}")
+        raise RuntimeError("Download dobara bhi fail hua — thodi der baad file phir bhejo")
+    path2 = str(path2 or path)
+    bad, detail = await _bad(path2)
+    if bad:
+        LOGGER.error(f"[Sync] re-download ke baad bhi file kharab: {detail}")
+        raise RuntimeError(f"Ye file khud adhoori/kharab hai ({detail}). Kisi player mein chala ke dekho aur sahi file dobara bhejo")
+    return path2
 
 
 # ───────────────────────── /sync ─────────────────────────
