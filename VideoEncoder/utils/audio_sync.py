@@ -490,6 +490,7 @@ class SyncResult:
     windows: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     drift: bool = False
+    segments: list = field(default_factory=list)   # [(orig_start, orig_end, lag)] — fan mein promo/cut ho to tukdon mein sync
 
     def lag_at(self, T: float) -> float:
         return (self.a - 1.0) * T + self.c
@@ -575,6 +576,53 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
 
 def _analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0,
              lag_max: float = DEFAULT_LAG_MAX, progress=None) -> SyncResult:
+    err, res = None, None
+    try:
+        res = _analyze_core(orig, fan, orig_audio_idx, fan_audio_idx, lag_max, progress)
+    except SyncError as e:
+        m = str(e)
+        if m == "Cancelled" or not any(k in m for k in ("Alag-alag", "Dono file", "Sirf kamzor")):
+            raise
+        err = e
+    if res is not None:
+        if res.drift or abs(res.a - 1.0) > 0.0003:
+            return res                                   # tempo-farak wali file mein tukdon wala sync nahi
+        cons = [w for w in res.windows if w.score >= 0.30 and w.margin >= 0.08]
+        if len(cons) >= 3 and all(abs(w.lag - res.c) < 0.25 for w in cons):
+            return res                                   # teeno jagah ek hi offset — promo/cut nahi
+    try:
+        oi, fi = probe(orig), probe(fan)
+        seg = _segment_analysis(orig, fan, orig_audio_idx, fan_audio_idx, oi["duration"], fi["duration"], lag_max, progress)
+    except SyncError as e:
+        if str(e) == "Cancelled":
+            raise
+        log(f"segments: SyncError {e}")
+        seg = None
+    except Exception as e:  # noqa: BLE001
+        log(f"segments: exception {e!r}")
+        seg = None
+    if seg is None:
+        if err is not None:
+            raise err
+        return res
+    segments, info, warns = seg
+    if res is None:
+        res = SyncResult(ok=True, a=1.0, c=segments[0][2], method="video-segments",
+                         confidence=sum(i[2] for i in info) / len(info))
+    if len(segments) > 1:
+        res.segments = [tuple(x) for x in segments]
+        res.a, res.c, res.drift = 1.0, segments[0][2], False
+        res.windows = [WinResult(i[0], i[1], i[2], i[3], "video") for i in info]
+        res.confidence = sum(i[2] for i in info) / len(info)
+        res.method = res.method or "video-segments"
+        res.warnings = [w for w in res.warnings if not w.startswith(("Sirf 1 jagah", "Alag jagah alag offset"))] + warns
+    elif res is not None and err is not None:
+        res.c = segments[0][2]
+    return res
+
+
+def _analyze_core(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0,
+                  lag_max: float = DEFAULT_LAG_MAX, progress=None) -> SyncResult:
     res = SyncResult()
     oi, fi = probe(orig), probe(fan)
     od, fd = oi["duration"], fi["duration"]
@@ -705,6 +753,200 @@ def _analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 
     return res
 
 
+
+# ───────────────────────── promo / extra part / cut (piecewise sync) ─────────────────────────
+# Fan dub mein beech mein channel ka promo (ya extra scene) judaa ho to ek constant offset kaam nahi karta: promo ke baad
+# lip-sync khisak jaata hai aur promo ki awaaz bachi rehti hai. Yahan poori timeline scan karke offset ke "jumps" dhundhte
+# hain aur fan audio ko tukdon mein kaat ke (promo hata ke) original timeline pe jodte hain.
+SEG_W = 30.0          # scan window (sec)
+SEG_HOP = 10.0        # scan step (sec)
+SEG_TOL = 0.30        # itne se zyada lag badle to naya tukda
+
+
+def _med(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return xs[n // 2] if n % 2 else 0.5 * (xs[n // 2 - 1] + xs[n // 2])
+
+
+def _zs(x):
+    np = _np()
+    x = x.astype(np.float32)
+    return (x - float(x.mean())) / (float(x.std()) + 1e-6)
+
+
+def _seg_features(orig, fan, oai, fai, od, fd):
+    """[(orig_sig, fan_sig)], rate  — video (motion + brightness change) ya na ho to audio envelope."""
+    om, ob = video_signal(orig, 0.0, od)
+    fm, fb = video_signal(fan, 0.0, fd)
+    if om is not None and fm is not None:
+        return [(om, fm), (ob, fb)], FPS, "video"
+    oa = audio_signal(orig, oai, 0.0, od)
+    fa = audio_signal(fan, fai, 0.0, fd)
+    if oa is not None and fa is not None:
+        return [(oa, fa)], ENV_RATE, "audio"
+    return None, 0, ""
+
+
+def _scan_windows(feats, rate, lag_max):
+    np = _np()
+    out = []
+    W = int(SEG_W * rate)
+    hop = int(SEG_HOP * rate)
+    nO = min(len(f[0]) for f in feats)
+    nF = min(len(f[1]) for f in feats)
+    for s0 in range(0, nO - W + 1, hop):
+        _check_cancel()
+        T0 = s0 / rate
+        lo = max(0, int((T0 - lag_max) * rate))
+        hi = min(nF, int((T0 + SEG_W + lag_max) * rate))
+        if hi - lo < W:
+            continue
+        curves, ok = [], True
+        for o, f in feats:
+            t = o[s0:s0 + W]
+            if float(t.std()) < 1e-3:
+                ok = False
+                break
+            curves.append(_ncc(t, f[lo:hi]))
+        if not ok:
+            continue
+        ncc = np.mean(curves, axis=0)
+        idx, p1, p2 = _best_peak(ncc, rate)
+        out.append((T0, (lo + idx) / rate - T0, p1, p1 - p2))
+    return out
+
+
+def _make_runs(wins):
+    good = [w for w in wins if w[2] >= 0.35 and w[3] >= 0.06]
+    runs = []
+    for w in good:
+        if runs and abs(w[1] - _med([x[1] for x in runs[-1][-4:]])) < SEG_TOL:
+            runs[-1].append(w)
+        else:
+            runs.append([w])
+    while True:
+        changed = False
+        if len(runs) > 1:
+            for i, r in enumerate(runs):
+                if len(r) < 2:                       # akela bhatka hua window — galat match
+                    runs.pop(i)
+                    changed = True
+                    break
+        merged = []
+        for r in runs:
+            if merged and abs(_med([x[1] for x in merged[-1]]) - _med([x[1] for x in r])) < SEG_TOL:
+                merged[-1] = merged[-1] + r
+                changed = changed or len(merged) < len(runs)
+            else:
+                merged.append(r)
+        if len(merged) != len(runs):
+            changed = True
+        runs = merged
+        if not changed:
+            break
+    return runs
+
+
+def _boundary(zfeats, rate, lo_t, hi_t, L1, L2):
+    """Jump orig ke kis time pe hua — [lo_t, hi_t] mein wo point jahan L1 se L2 pe badalna sabse achha match de."""
+    np = _np()
+    i0, i1 = int(lo_t * rate), int(hi_t * rate)
+    if i1 <= i0 + 1:
+        return 0.5 * (lo_t + hi_t)
+    idx = np.arange(i0, i1)
+    d1 = np.zeros(len(idx), np.float64)
+    d2 = np.zeros(len(idx), np.float64)
+    for zo, zf in zfeats:
+        for L, d in ((L1, d1), (L2, d2)):
+            j = idx + int(round(L * rate))
+            valid = (j >= 0) & (j < len(zf)) & (idx < len(zo))
+            diff = np.full(len(idx), 1.0)
+            diff[valid] = np.abs(zo[idx[valid]] - zf[j[valid]])
+            d += diff
+    c1 = np.concatenate(([0.0], np.cumsum(d1)))
+    c2 = np.concatenate(([0.0], np.cumsum(d2)))
+    cost = c1 + (c2[-1] - c2)
+    ks = np.where(cost <= float(cost.min()) + 1e-3)[0]
+    k = int(ks[len(ks) // 2])
+    return (i0 + k) / rate
+
+
+def _refine_lag(feats, rate, t0, t1, lag0):
+    """Ek tukde ke andar lag ko sub-frame tak sahi karo (lag0 ± 1s)."""
+    np = _np()
+    if t1 - t0 > 120:
+        mid = 0.5 * (t0 + t1)
+        t0, t1 = mid - 60, mid + 60
+    i0, i1 = int(t0 * rate), int(t1 * rate)
+    n = i1 - i0
+    if n < rate * 8:
+        return lag0
+    lo = int((t0 + lag0 - 1.0) * rate)
+    hi = int((t1 + lag0 + 1.0) * rate)
+    if lo < 0 or hi > min(len(f[1]) for f in feats):
+        return lag0
+    curves = []
+    for o, f in feats:
+        if i1 > len(o) or float(o[i0:i1].std()) < 1e-3:
+            return lag0
+        curves.append(_ncc(o[i0:i1], f[lo:hi]))
+    ncc = np.mean(curves, axis=0)
+    idx, p1, _p2 = _best_peak(ncc, rate)
+    lag = (lo + idx) / rate - t0
+    return lag if (p1 >= 0.3 and abs(lag - lag0) < 1.0) else lag0
+
+
+def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
+    """Return (segments, runs_info, warnings) ya None. segments = [(orig_start, orig_end, lag)]."""
+    np = _np()
+    if progress:
+        progress("🔎 Step 2/3 — poori timeline check (promo / extra part / cut dhundh raha hoon)...")
+    feats, rate, kind = _seg_features(orig, fan, oai, fai, od, fd)
+    if not feats:
+        log("segments: signal nahi bana")
+        return None
+    wins = _scan_windows(feats, rate, lag_max)
+    runs = _make_runs(wins)
+    log(f"segments[{kind}]: windows={len(wins)} valid_runs={len(runs)} :: "
+        + "; ".join(f"[{r[0][0]:.0f}-{r[-1][0] + SEG_W:.0f}s lag={_med([x[1] for x in r]):+.2f} n={len(r)}]" for r in runs))
+    if not runs:
+        return None
+    zf = [(_zs(o), _zs(f)) for o, f in feats]
+    lags = [_med([x[1] for x in r]) for r in runs]
+    cuts = [0.0]
+    for k in range(len(runs) - 1):
+        end_k = runs[k][-1][0] + SEG_W
+        start_n = runs[k + 1][0][0]
+        lo_t, hi_t = (min(end_k, start_n), max(end_k, start_n))
+        cuts.append(_boundary(zf, rate, lo_t, hi_t, lags[k], lags[k + 1]))
+    cuts.append(od)
+    segs, info = [], []
+    for k in range(len(runs)):
+        t0, t1 = cuts[k], cuts[k + 1]
+        c = _refine_lag(feats, rate, t0 + 1.0, t1 - 1.0, lags[k]) if t1 - t0 > 10 else lags[k]
+        segs.append([t0, t1, c])
+        info.append((0.5 * (t0 + t1), c, float(np.mean([x[2] for x in runs[k]])), float(np.mean([x[3] for x in runs[k]]))))
+    # bahut chhote ya same-lag tukde jodo
+    out = []
+    for sg in segs:
+        if out and abs(out[-1][2] - sg[2]) < SEG_TOL:
+            out[-1][1] = sg[1]
+        else:
+            out.append(sg)
+    warns = []
+    for a, b in zip(out, out[1:]):
+        d = b[2] - a[2]
+        mm, ss = int(a[1] // 60), a[1] % 60
+        if d > 0:
+            warns.append(f"{mm}:{ss:04.1f} pe fan dub mein {d:.1f}s EXTRA hissa (promo/extra scene) mila — hata diya")
+        else:
+            warns.append(f"{mm}:{ss:04.1f} pe fan dub mein {-d:.1f}s ka hissa KAM hai (cut) — wahan khaali awaaz rahegi")
+    for w in warns:
+        log("segments: " + w)
+    return [tuple(x) for x in out], info, warns
+
+
 # ───────────────────────── mux ─────────────────────────
 _ATEMPO_CACHE: dict = {}
 
@@ -736,10 +978,45 @@ def atempo_delay(a: float, sr: int = 48000) -> float:
     return d
 
 
+def _build_segment_filter(segments, manual_shift: float, orig_dur: float, fan_audio_idx: int) -> tuple[str, float]:
+    """Har tukde ke liye fan audio ka sahi hissa kaato (promo wala hissa skip), original timeline pe jodo."""
+    K = len(segments)
+    fade = 0.012
+    labels = "".join(f"[x{k}]" for k in range(K))
+    chains = [f"[1:a:{fan_audio_idx}]asplit={K}{labels}"]
+    outs = []
+    for k, (t0, t1, c) in enumerate(segments):
+        L = max(0.01, t1 - t0)
+        src = t0 + c - manual_shift                       # fan audio mein is tukde ka shuru
+        parts = []
+        if src >= 0:
+            parts.append(f"atrim=start={src:.4f}:end={src + L:.4f}")
+            parts.append("asetpts=PTS-STARTPTS")
+        else:
+            keep = L + src
+            parts.append(f"atrim=start=0:end={max(0.01, keep):.4f}")
+            parts.append("asetpts=PTS-STARTPTS")
+            parts.append(f"adelay={int(round(-src * 1000))}:all=1")
+        parts.append("apad")
+        parts.append(f"atrim=duration={L:.4f}")
+        parts.append("asetpts=PTS-STARTPTS")
+        if k > 0:
+            parts.append(f"afade=t=in:st=0:d={fade}")
+        if k < K - 1:
+            parts.append(f"afade=t=out:st={max(0.0, L - fade):.4f}:d={fade}")
+        chains.append(f"[x{k}]" + ",".join(parts) + f"[s{k}]")
+        outs.append(f"[s{k}]")
+    chains.append("".join(outs) + f"concat=n={K}:v=0:a=1[cc]")
+    chains.append(f"[cc]apad,atrim=duration={orig_dur:.3f},asetpts=PTS-STARTPTS[fa]")
+    return ";".join(chains), segments[0][2] - manual_shift
+
+
 def build_filter(res: SyncResult, manual_shift: float, orig_dur: float, fan_audio_idx: int,
                  fan_sr: int = 48000) -> tuple[str, float]:
     """Fan audio ka filter chain. manual_shift: + = audio der se (late), − = pehle.
     Return (filter_complex string, final_shift_seconds)."""
+    if getattr(res, "segments", None) and len(res.segments) > 1:
+        return _build_segment_filter(res.segments, manual_shift, orig_dur, fan_audio_idx)
     a, c = res.a, res.c - res.a * manual_shift          # output T pe fan_t = a*(T-m) + c
     parts = []
     if abs(a - 1.0) > 0.0003:
