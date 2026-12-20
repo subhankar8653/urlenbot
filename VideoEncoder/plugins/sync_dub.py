@@ -648,8 +648,21 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         await status.edit("<b>📤 Uploading...</b>", parse_mode=ParseMode.HTML)
         # /url jaisa hi upload: default caption (+ caption style, swap, community tag), saved thumbnail/cover,
         # auto channel upload — bas caption ke end mein "[Fan Dub]" extra aur file .mkv hi rehti hai
+        cap = None
+        try:
+            from ..utils import auto_caption as _AC
+            from ..utils.community import get_community_tag
+            from ..utils.database.access_db import db as _db
+            chan = await get_community_tag(uid, all_names=True)
+            bl = await _db.get_blacklist(uid)
+            cap = await asyncio.to_thread(_AC.build_fandub_caption, os.path.basename(orig), out_path,
+                                          args["lang_name"] or "Hindi", chan, bl)
+            lg.add(f"caption: {cap}")
+        except Exception as ce:                    # caption build fail ho to bhi upload na ruke
+            LOGGER.warning(f"[Sync] fandub caption fail: {ce!r}")
         await upload_to_tg(out_path, orig_message, status, "OG", user_id=uid,
-                           source_name=os.path.basename(orig), tag="[Fan Dub]", ext=".mkv")
+                           source_name=os.path.basename(orig), tag="[Fan Dub]", ext=".mkv",
+                           custom_caption=cap, caption_ext=".mp4")
         try:
             await orig_message.reply(rep, parse_mode=ParseMode.HTML)
         except Exception:

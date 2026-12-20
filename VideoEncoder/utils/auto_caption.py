@@ -566,3 +566,123 @@ def smart_caption(original_caption, filepath, resolution=None, channel='@SBANIME
         has_eng_sub=has_eng_sub,
         blacklist=blacklist,
     )
+
+
+# ───────────────────────── Fan-dub (/sync) caption ─────────────────────────
+# Format:  Magical Explorer S01E09 480p x264 (Hindi Fan Dub) ESub [@SBANIME]
+# Original ka naam kaisa bhi ho — "[𝐀ɴɪᴍᴇ 𝐅ᴜʀʏ] [S-01] [EP-09] Magical Explorer [480p] [Dual Audio].mp4",
+# "Show S01E09 720p.mkv", "Ep-09 S1 Show [Sub] [480p].mkv" — season/episode/title nikaalta hai.
+_FANCY_CH = re.compile('[\U0001D400-\U0001D7FF\u0299\u026a\u029c\u029f\u0274\u0280\u028f\u0262\u01eb\u1d00-\u1d2b\ua730\ua731]')
+_MEDIA_EXT_RE = re.compile(r'\.(mp4|mkv|avi|mov|flv|wmv|ts|m4v|webm)$', re.IGNORECASE)
+_SE_COMBO_RE = re.compile(
+    r'(?<![A-Za-z0-9])S(?:eason)?[\s\-_.]*0*(\d{1,2})[\s\-_.\]\)]*[\[\(]?\s*E(?:P|pisode)?[\s\-_.]*0*(\d{1,4})(?![A-Za-z0-9])',
+    re.IGNORECASE)
+_S_ONLY_RE = re.compile(r'(?<![A-Za-z0-9])S(?:eason)?[\s\-_.]*0*(\d{1,2})(?![A-Za-z0-9])', re.IGNORECASE)
+_E_ONLY_RE = re.compile(r'(?<![A-Za-z0-9])E(?:P|pisode)?[\s\-_.]*0*(\d{1,4})(?![A-Za-z0-9])', re.IGNORECASE)
+_JUNK_WORDS_RE = re.compile(
+    r'(?<![A-Za-z0-9])(?:x264|x265|h\.?26[45]|hevc|avc|10\s?bit|web-?dl|web-?rip|blu-?ray|bd-?rip|br-?rip|hd-?rip|dvd-?rip|'
+    r'aac|ac3|eac3|ddp?5\.1|dual\s*audio|multi\s*audio|hindi|english|japanese|tamil|telugu|esub|e-?sub|sub(?:bed|s)?|dub(?:bed)?|'
+    r'fan\s*dub|uncut|hd|fhd|uhd)(?![A-Za-z0-9])', re.IGNORECASE)
+
+
+def parse_release_name(name):
+    """Return dict(title, season, episode, quality) — koi cheez na mile to None."""
+    s = os.path.basename(name or '')
+    s = _MEDIA_EXT_RE.sub('', s).replace('_', ' ')
+    s = re.sub(r'\s+', ' ', s).strip()
+    season = episode = None
+    m = _SE_COMBO_RE.search(s)
+    if m:
+        season, episode = int(m.group(1)), int(m.group(2))
+        s = s[:m.start()] + ' ' + s[m.end():]
+    else:
+        m_e = _E_ONLY_RE.search(s)
+        if m_e:
+            episode = int(m_e.group(1))
+            s = s[:m_e.start()] + ' ' + s[m_e.end():]
+        m_s = _S_ONLY_RE.search(s)
+        if m_s:
+            season = int(m_s.group(1))
+            s = s[:m_s.start()] + ' ' + s[m_s.end():]
+    quality = None
+    m_q = re.search(r'(?<![A-Za-z0-9])(2160|1440|1080|720|576|480|360|240)\s*p(?![A-Za-z0-9])', s, re.IGNORECASE)
+    if m_q:
+        quality = f'{m_q.group(1)}p'
+    # bracket ke andar title ho sakta hai ("[Group] [S-01] [EP-09] [Show Name] [480p]") — pehle candidates yaad rakho
+    _brs = [(m.start(), m.group(1).strip()) for m in re.finditer(r'\[([^\]]*)\]', s)]
+    # brackets / round brackets (group, quality, audio tags) poore hata do
+    s = re.sub(r'\[[^\]]*\]', ' ', s)
+    s = re.sub(r'\([^)]*\)', ' ', s)
+    s = re.sub(r'(?<![A-Za-z0-9])(?:2160|1440|1080|720|576|480|360|240)\s*p(?![A-Za-z0-9])', ' ', s, flags=re.IGNORECASE)
+    s = _JUNK_WORDS_RE.sub(' ', s)
+    # fancy-font (𝐀ɴɪᴍᴇ 𝐅ᴜʀʏ jaise) uploader/brand words hata do
+    s = ' '.join(w for w in s.split() if not _FANCY_CH.search(w))
+    title = re.sub(r'\s+', ' ', s).strip(' .-_|~:')
+    title = re.sub(r'\s+in$', '', title, flags=re.IGNORECASE).strip(' .-_|~:')     # "Show S02E06 in Hindi" ka bacha "in"
+    if not title:
+        cands = []
+        for pos, txt in _brs:
+            t = _JUNK_WORDS_RE.sub(' ', txt)
+            t = re.sub(r'(?<![A-Za-z0-9])(?:2160|1440|1080|720|576|480|360|240)\s*p(?![A-Za-z0-9])', ' ', t, flags=re.IGNORECASE)
+            t = re.sub(r'\s+', ' ', t).strip(' .-_')
+            if (not t or len(t) < 3 or _FANCY_CH.search(t) or pos == 0 or '@' in t or re.search(r'\.[a-z]{2,4}\b', t, re.I)
+                    or _SE_COMBO_RE.fullmatch(t) or _S_ONLY_RE.fullmatch(t) or _E_ONLY_RE.fullmatch(t)
+                    or re.fullmatch(r'[\d\s.\-_]+', t)):
+                continue
+            cands.append(t)
+        if cands:
+            title = max(cands, key=len)
+    if episode is None:
+        # bina E/EP ke "Title - 09" jaisa naam
+        m_n = re.search(r'(?:^|[\s\-_])0*(\d{1,3})\s*$', title)
+        if m_n and title[:m_n.start()].strip(' .-_'):
+            episode = int(m_n.group(1))
+            title = title[:m_n.start()].strip(' .-_')
+    return {'title': title or None, 'season': season, 'episode': episode, 'quality': quality}
+
+
+def build_fandub_caption(src_name, out_path, lang_name='Hindi', channel='@SBANIME', blacklist=None):
+    """Fan-dub output ka caption (extension ke bina):
+         Magical Explorer S01E09 480p x264 (Hindi Fan Dub) ESub [@SBANIME]
+    x264/x265 + quality + ESub — output file ke asli streams se (ffprobe)."""
+    info = parse_release_name(src_name)
+    title, season, episode = info['title'], info['season'], info['episode']
+    if not title:                                   # parse fail — purana parser
+        try:
+            t2, s2, e2 = extract_anime_info(os.path.basename(src_name), {}, blacklist=blacklist)
+        except Exception:
+            t2, s2, e2 = None, None, None
+        title = (t2 or '').strip() or _MEDIA_EXT_RE.sub('', os.path.basename(src_name))
+        season = season or s2
+        episode = episode or e2
+    md = get_media_metadata(out_path)
+    quality = detect_quality_from_metadata(md) or info['quality']
+    if not quality:
+        for st in md.get('streams', []):
+            if st.get('codec_type') == 'video' and st.get('height'):
+                quality = f"{st['height']}p"
+                break
+    codec = None
+    esub = False
+    for st in md.get('streams', []):
+        ct = st.get('codec_type')
+        if ct == 'video' and not codec:
+            cn = (st.get('codec_name') or '').lower()
+            codec = {'h264': 'x264', 'hevc': 'x265', 'av1': 'AV1', 'vp9': 'VP9'}.get(cn, cn.upper() or None)
+        elif ct == 'subtitle':
+            lg = ((st.get('tags') or {}).get('language') or 'und').lower()
+            if lg in ('eng', 'en', 'und', ''):
+                esub = True
+    parts = [title]
+    if episode is not None:
+        parts.append(f"S{(season or 1):02d}E{episode:02d}" if episode < 100 else f"S{(season or 1):02d}E{episode}")
+    if quality:
+        parts.append(quality)
+    if codec:
+        parts.append(codec)
+    parts.append(f"({lang_name or 'Hindi'} Fan Dub)")
+    if esub:
+        parts.append('ESub')
+    if channel:
+        parts.append(f'[{channel}]')
+    return re.sub(r'\s+', ' ', ' '.join(parts)).strip()

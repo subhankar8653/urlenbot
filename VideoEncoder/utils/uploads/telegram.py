@@ -456,12 +456,14 @@ async def _send_cover_photo(path):
 
 
 async def upload_to_tg(new_file, message, msg, resolution='480', *, user_id=None,
-                       source_name=None, tag=None, ext=None):
+                       source_name=None, tag=None, ext=None, custom_caption=None, caption_ext='.mp4'):
     """user_id / source_name / tag / ext — sirf /sync (fan dub) ke liye optional:
          user_id     : message.from_user bot ho sakta hai (callback), isliye asli user ki id
          source_name : caption isi (original) file ke naam se banao
          tag         : default caption ke end mein extra tag, jaise "[Fan Dub]"
          ext         : output extension (".mkv") — warna purana behaviour (.mp4 naam)
+         custom_caption : bana-banaya caption (extension ke bina) — auto caption/style skip; dikhne wale text ke end
+                          mein caption_ext (".mp4") lagta hai, asli file ka naam ext (.mkv) hi rehta hai
     Baaki sab (caption style, swap, thumbnail, cover, channel upload) bilkul /url jaisa."""
     c_time = time.time()
     filename = os.path.basename(new_file)
@@ -480,11 +482,15 @@ async def upload_to_tg(new_file, message, msg, resolution='480', *, user_id=None
     uid = user_id or message.from_user.id
     user_blacklist = await db.get_blacklist(uid)
     caption_channel = await get_community_tag(uid, all_names=True)
-    caption = smart_caption(original_caption, new_file, resolution, channel=caption_channel, blacklist=user_blacklist)
-    caption = await apply_swap(caption, uid)
     _out_ext = ext or '.mp4'
-    if tag:
-        caption = add_caption_tag(caption, tag, _out_ext)
+    if custom_caption:
+        caption = custom_caption + (caption_ext or '')
+        caption = await apply_swap(caption, uid)
+    else:
+        caption = smart_caption(original_caption, new_file, resolution, channel=caption_channel, blacklist=user_blacklist)
+        caption = await apply_swap(caption, uid)
+        if tag:
+            caption = add_caption_tag(caption, tag, _out_ext)
 
     # Styled caption + rename ke liye PURANA path (anime-info isi se nikalta hai) yaad rakho
     src_path_for_caption = new_file
@@ -506,6 +512,8 @@ async def upload_to_tg(new_file, message, msg, resolution='480', *, user_id=None
     probe_task = asyncio.ensure_future(probe_media_async(new_file))
 
     async def _bold_caption():
+        if custom_caption:                       # /sync: user ka diya hua exact format — style template se mat badlo
+            return f'<b>{caption}</b>'
         # GLOBAL caption style (/caption_style) — /upload, /url (manual + auto), sab isi
         # function (upload_to_tg) se guzarte hain, isliye ek hi jagah fix sabhi jagah lagta hai.
         style_id = caption_style.get_current_style_id()
