@@ -981,6 +981,8 @@ def verify_reuse(orig: str, fan: str, res: SyncResult, orig_audio_idx: int, fan_
         pts = [0.5 * (a + b) for a, b, _c in sorted(longest)]
     if len(pts) < 2:
         pts = [od * 0.3, od * 0.75]
+    if ref_dur and abs(od - ref_dur) < 0.25:
+        pts = pts[-1:]                 # lambai bilkul same (same release ki doosri quality) — 1 jagah check kaafi, fast
     for n, T in enumerate(pts, 1):
         _check_cancel()
         if progress:
@@ -1095,6 +1097,26 @@ def build_filter(res: SyncResult, manual_shift: float, orig_dur: float, fan_audi
     return f"[1:a:{fan_audio_idx}]{chain}[fa]", shift
 
 
+def sub_codecs(path: str) -> list:
+    """Subtitle streams ke codec naam (order: file mein jaise hain)."""
+    ffp = shutil.which("ffprobe") or "ffprobe"
+    rc, out, _e = _popen_wait([ffp, "-v", "error", "-select_streams", "s", "-show_entries", "stream=codec_name",
+                               "-of", "csv=p=0", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    return [ln.strip().split(",")[0] for ln in (out or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
+
+
+def _sub_args(orig: str) -> list:
+    """mp4 ke mov_text subtitles mkv mein copy nahi hote — srt mein badlo (baaki codec copy)."""
+    args = []
+    try:
+        for i, c in enumerate(sub_codecs(orig)):
+            if c in ("mov_text", "tx3g"):
+                args += [f"-c:s:{i}", "srt"]
+    except Exception:
+        pass
+    return args
+
+
 def mux_cmd(orig: str, fan: str, out: str, res: SyncResult, mode: str, manual_shift: float,
             orig_info: dict, fan_audio_idx: int = 0, lang: str = "und", title: str = "Fan Dub",
             bitrate: str = DEFAULT_ABR, channels: int = 2, fan_sr: int = 48000) -> tuple[list, float]:
@@ -1102,12 +1124,14 @@ def mux_cmd(orig: str, fan: str, out: str, res: SyncResult, mode: str, manual_sh
     ff = shutil.which("ffmpeg") or "ffmpeg"
     flt, shift = build_filter(res, manual_shift, orig_info["duration"], fan_audio_idx, fan_sr)
     n_orig_a = len(orig_info["audio"]) if mode == "both" else 0
-    cmd = [ff, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(orig), "-i", str(fan),
+    # Subtitle/attachment streams original ko DOOBARA (3rd input) kholke lo — sparse subtitle tracks (kai tracks, kam events)
+    # same input se aane par ffmpeg ka interleave bigad jaata tha (audio/video file mein sau-sau MB door).
+    cmd = [ff, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(orig), "-i", str(fan), "-i", str(orig),
            "-filter_complex", flt, "-map", "0:v"]
     if mode == "both":
         cmd += ["-map", "0:a?"]
-    cmd += ["-map", "[fa]", "-map", "0:s?", "-map", "0:t?", "-map_chapters", "0",
-            "-c", "copy", f"-c:a:{n_orig_a}", "aac", f"-b:a:{n_orig_a}", bitrate, f"-ac:a:{n_orig_a}", str(channels),
+    cmd += ["-map", "[fa]", "-map", "2:s?", "-map", "2:t?", "-map_chapters", "0",
+            "-c", "copy"] + _sub_args(orig) + [f"-c:a:{n_orig_a}", "aac", f"-b:a:{n_orig_a}", bitrate, f"-ac:a:{n_orig_a}", str(channels),
             f"-metadata:s:a:{n_orig_a}", f"title={title}", f"-metadata:s:a:{n_orig_a}", f"language={lang}"]
     for i in range(n_orig_a):
         cmd += [f"-disposition:a:{i}", "0"]
@@ -1120,10 +1144,11 @@ def mux_fast_cmd(orig: str, synced_audio: str, out: str, mode: str, orig_info: d
     """Doosri quality: pehle quality se nikala hua synced audio (.mka) seedha copy — koi filter / re-encode nahi."""
     ff = shutil.which("ffmpeg") or "ffmpeg"
     n_orig_a = len(orig_info["audio"]) if mode == "both" else 0
-    cmd = [ff, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(orig), "-i", str(synced_audio), "-map", "0:v"]
+    cmd = [ff, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(orig), "-i", str(synced_audio), "-i", str(orig),
+           "-map", "0:v"]
     if mode == "both":
         cmd += ["-map", "0:a?"]
-    cmd += ["-map", "1:a:0", "-map", "0:s?", "-map", "0:t?", "-map_chapters", "0", "-c", "copy",
+    cmd += ["-map", "1:a:0", "-map", "2:s?", "-map", "2:t?", "-map_chapters", "0", "-c", "copy"] + _sub_args(orig) + [
             f"-metadata:s:a:{n_orig_a}", f"title={title}", f"-metadata:s:a:{n_orig_a}", f"language={lang}"]
     for i in range(n_orig_a):
         cmd += [f"-disposition:a:{i}", "0"]
@@ -1250,58 +1275,102 @@ def interleave_gap_mb(path: str, audio_sel: str = "a:0") -> float:
     return worst / 1048576.0
 
 
-def validate_output(path: str, exp_dur: float, audio_idx: int = 0):
-    """Bani hui file ki jaanch. Return (problems, fixable_by_remux, source_bad).
-       problems: list[str] — khaali = sab theek."""
+def validate_output(path: str, exp_dur: float, audio_idx: int = 0, deep_audio: bool = True, video_probes: int = 6):
+    """Bani hui file ki jaanch (saare checks PARALLEL chalte hain). Return (problems, fixable_by_remux, source_bad).
+       deep_audio=False: audio full-decode skip (jab audio pehle se jaanchi hui ho, jaise fast path mein).
+       video_probes=0: sirf container/interleave/Cues (auto-fix ke baad quick re-check)."""
+    import bisect
+    from concurrent.futures import ThreadPoolExecutor
     ff = shutil.which("ffmpeg") or "ffmpeg"
+    ffp = shutil.which("ffprobe") or "ffprobe"
     problems: list = []
     fixable = False
     source_bad = False
     info = probe(path)
     dur = info.get("duration") or 0.0
+    v_idx = (info.get("video") or [{}])[0].get("index")
+    a_list = info.get("audio") or []
+    a_idx = a_list[audio_idx]["index"] if audio_idx < len(a_list) else None
+
+    def _container():           # packets padho (decode nahi) — container errors
+        rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-c", "copy", "-f", "null", "-"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+        return rc, [ln for ln in (e or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
+
+    def _packets():             # 1 hi ffprobe pass: sab streams ke packet position (interleave check)
+        rc, out, _e = _popen_wait([ffp, "-v", "error", "-show_entries", "packet=stream_index,pts_time,pos",
+                                   "-of", "csv=p=0", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=600)
+        v, a = [], []
+        for ln in (out or b"").decode("utf-8", "ignore").splitlines():
+            x = ln.split(",")
+            if len(x) < 3 or x[1] in ("", "N/A") or x[2] in ("", "N/A"):
+                continue
+            try:
+                si, pt, pos = int(x[0]), float(x[1]), int(x[2])
+            except ValueError:
+                continue
+            if si == v_idx:
+                v.append((pt, pos))
+            elif si == a_idx:
+                a.append((pt, pos))
+        v.sort()
+        a.sort()
+        if not v or not a:
+            return 0.0
+        vt = [q[0] for q in v]
+        worst = 0
+        for t, pos in a[::max(1, len(a) // 400)]:
+            i = min(bisect.bisect_left(vt, t), len(v) - 1)
+            worst = max(worst, abs(v[i][1] - pos))
+        return worst / 1048576.0
+
+    def _audio_decode():
+        rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:a:{audio_idx}", "-vn", "-f", "null", "-"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+        return [ln for ln in (e or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
+
+    def _vprobe(fr):
+        t0 = max(0.0, min(dur * fr, dur - 10))
+        rc, out, _e = _popen_wait([ff, "-nostdin", "-v", "error", "-ss", f"{t0:.2f}", "-t", "8", "-i", str(path),
+                                   "-map", "0:v:0", "-an", "-sn", "-vf", "fps=2,scale=16:16,format=gray",
+                                   "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        return rc != 0 or len(out or b"") < 256 * 8 * 2 * 0.6
+
+    fracs = {0: (), 3: (0.1, 0.5, 0.9), 4: (0.05, 0.35, 0.65, 0.95)}.get(video_probes, (0.04, 0.2, 0.4, 0.6, 0.8, 0.95))
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        f_cont = ex.submit(_container)
+        f_pkt = ex.submit(_packets)
+        f_aud = ex.submit(_audio_decode) if deep_audio else None
+        f_vid = [ex.submit(_vprobe, fr) for fr in fracs] if (dur > 60 and info.get("video")) else []
+        rc, errs = f_cont.result()
+        gap = f_pkt.result()
+        ae = f_aud.result() if f_aud else []
+        bad = sum(1 for f in f_vid if f.result())
+
     if exp_dur and abs(dur - exp_dur) > max(2.0, exp_dur * 0.01):
         problems.append(f"duration galat ({dur:.1f}s, honi chahiye {exp_dur:.1f}s)")
         fixable = True
     if path.lower().endswith(".mkv") and not mkv_cues_front(path):
         problems.append("seek index (Cues) file ke end mein — stream karte waqt ruk-ruk ke chalega")
         fixable = True
-    # container-level (packets padho, decode nahi) — fast
-    rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-c", "copy", "-f", "null", "-"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
-    errs = [ln for ln in (e or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
     if rc != 0 or errs:
         problems.append(f"container mein {len(errs)} error ({(errs[0] if errs else 'rc=%d' % rc)[:90]})")
         if len(errs) >= 10:
             source_bad = True               # data hi kharab — remux se theek nahi hota
         else:
             fixable = True
-    gap = interleave_gap_mb(path, f"a:{audio_idx}")
     gap_limit = max(8.0, os.path.getsize(path) / max(dur, 1.0) * 15 / 1048576.0)     # ~15 sec ka data (high bitrate 1080p ke liye)
     if gap > gap_limit:
         problems.append(f"audio/video file mein {gap:.0f}MB door-door (kharab interleave)")
         fixable = True
-    # audio poora decode (fast)
-    rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:a:{audio_idx}", "-vn", "-f", "null", "-"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
-    ae = [ln for ln in (e or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
     if ae:
         problems.append(f"fan audio decode mein {len(ae)} error")
         if len(ae) >= 10:
             source_bad = True
-    # video: 6 jagah 8s ka strict decode
-    if dur > 60 and info.get("video"):
-        bad = 0
-        for fr in (0.04, 0.2, 0.4, 0.6, 0.8, 0.95):
-            t0 = max(0.0, min(dur * fr, dur - 10))
-            rc, out, e = _popen_wait([ff, "-nostdin", "-v", "error", "-ss", f"{t0:.2f}", "-t", "8", "-i", str(path),
-                                      "-map", "0:v:0", "-an", "-sn", "-vf", "fps=2,scale=16:16,format=gray",
-                                      "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-            if rc != 0 or len(out or b"") < 256 * 8 * 2 * 0.6:
-                bad += 1
-        if bad:
-            problems.append(f"video {bad}/6 jagah decode nahi ho raha")
-            source_bad = True
+    if bad:
+        problems.append(f"video {bad}/{len(fracs)} jagah decode nahi ho raha")
+        source_bad = True
     return problems, fixable, source_bad
 
 

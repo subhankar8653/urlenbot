@@ -582,7 +582,7 @@ _E_ONLY_RE = re.compile(r'(?<![A-Za-z0-9])E(?:P|pisode)?[\s\-_.]*0*(\d{1,4})(?![
 _JUNK_WORDS_RE = re.compile(
     r'(?<![A-Za-z0-9])(?:x264|x265|h\.?26[45]|hevc|avc|10\s?bit|web-?dl|web-?rip|blu-?ray|bd-?rip|br-?rip|hd-?rip|dvd-?rip|'
     r'aac|ac3|eac3|ddp?5\.1|dual\s*audio|multi\s*audio|hindi|english|japanese|tamil|telugu|esub|e-?sub|sub(?:bed|s)?|dub(?:bed)?|'
-    r'fan\s*dub|uncut|hd|fhd|uhd)(?![A-Za-z0-9])', re.IGNORECASE)
+    r'fan\s*dub|uncut|hd|fhd|uhd|hdri|hdrip|hdr10|hdr|repack|proper|remux)(?![A-Za-z0-9])', re.IGNORECASE)
 
 
 def parse_release_name(name):

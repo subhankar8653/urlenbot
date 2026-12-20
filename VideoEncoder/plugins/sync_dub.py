@@ -737,12 +737,14 @@ async def _finish_upload(uid: int, orig: str, out_path: str, args: dict, status,
                        custom_caption=cap, caption_ext=".mp4")
 
 
-async def _post_check(out_path: str, oi: dict, mode: str, lg, prog: dict):
+async def _post_check(out_path: str, oi: dict, mode: str, lg, prog: dict, fast: bool = False):
     """Bani hui file jaanchi jaati hai. Return (notes, fatal_reason_or_None).
     Chhoti dikkat (Cues end mein, interleave, timestamps) — auto-fix. Data hi kharab — fatal, upload nahi."""
     aidx = len(oi["audio"]) if mode == "both" else 0
     prog["text"] = "<b>🔍 Output file check ho rahi hai (stream-safe / corrupt?)...</b>"
-    problems, fixable, bad = await _bg(AS.validate_output, out_path, oi["duration"], aidx)
+    # fast path: audio pehle hi jaanchi hui (copy hai) — audio full-decode skip, video ke 4 jagah probe; sab parallel
+    problems, fixable, bad = await _bg(AS.validate_output, out_path, oi["duration"], aidx,
+                                       not fast, 4 if fast else 6)
     notes: list = []
     if not problems:
         lg.add("output check: OK")
@@ -754,8 +756,8 @@ async def _post_check(out_path: str, oi: dict, mode: str, lg, prog: dict):
     if fixable:
         prog["text"] = "<b>🛠 Output mein dikkat mili — auto-fix ho raha hai...</b>"
         okfix = await _bg(AS.repair_output, out_path)
-        if okfix:
-            p2, _f2, bad2 = await _bg(AS.validate_output, out_path, oi["duration"], aidx)
+        if okfix:       # sirf container/interleave/Cues dobara dekho (decode wale checks pehle ho chuke)
+            p2, _f2, bad2 = await _bg(AS.validate_output, out_path, oi["duration"], aidx, False, 0)
         else:
             p2, bad2 = problems, False
         lg.add(f"auto-fix: ok={okfix} remaining={p2}")
@@ -793,22 +795,26 @@ async def _do_fast(bot: Client, uid: int, sess: dict, status, orig_message: Mess
         await _bg(AS.run_mux, cmd, 3600, oi["duration"], _mux_prog)
         if not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024 * 100:
             raise AS.SyncError("Output file nahi bani")
-        notes, fatal = await _post_check(out_path, oi, mode, lg, prog)
+        notes, fatal = await _post_check(out_path, oi, mode, lg, prog, fast=True)
         if fatal:
             raise AS.SyncError(fatal)
         stop.set()
         await watcher
+        out_mb = os.path.getsize(out_path) / 1048576           # upload ke BAAD file ka naam badal jaata hai — size pehle lo
         await status.edit("<b>📤 Uploading...</b>", parse_mode=ParseMode.HTML)
         await _finish_upload(uid, orig, out_path, args, status, orig_message, lg)
-        label = sess.get("last_label") or ""
-        rep = (f"✅ <b>{label}</b> ho gayi — ⚡ synced audio reuse (verify OK) • "
-               f"{os.path.getsize(out_path) / 1048576:.0f} MB")
-        if notes:
-            rep += "\n" + "\n".join(notes)
+        # upload ho chuka — ab report mein kuch bhi gadbad ho to quality ko fail mat batao
         try:
-            await orig_message.reply(rep, parse_mode=ParseMode.HTML)
-        except Exception:
-            await bot.send_message(uid, rep, parse_mode=ParseMode.HTML)
+            label = sess.get("last_label") or ""
+            rep = f"✅ <b>{label}</b> ho gayi — ⚡ synced audio reuse (verify OK) • {out_mb:.0f} MB"
+            if notes:
+                rep += "\n" + "\n".join(notes)
+            try:
+                await orig_message.reply(rep, parse_mode=ParseMode.HTML)
+            except Exception:
+                await bot.send_message(uid, rep, parse_mode=ParseMode.HTML)
+        except Exception as re_:
+            LOGGER.warning(f"[Sync] fast report fail: {re_!r}")
         return True
     except asyncio.CancelledError:
         raise
@@ -912,6 +918,7 @@ async def _process_item(bot: Client, uid: int, sess: dict, item: dict, pm, n: in
             pass
         return False, "video nahi mila"
     label = _quality_label(path, oi)
+    item["label"] = label                      # summary mein "original" nahi, asli quality (1080p) dikhe
     sess["orig"], sess["orig_info"], sess["last_label"], sess["ts"] = path, oi, label, time.time()
     reuse = False
     why = ""
