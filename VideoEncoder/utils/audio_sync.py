@@ -1029,6 +1029,13 @@ def atempo_delay(a: float, sr: int = 48000) -> float:
     return d
 
 
+# Dub ki awaaz ke liye 96k stereo AAC kaafi hai (pehle 192k tha — audio hi video jitni badi ho jaati thi).
+DEFAULT_ABR = "96k"
+# mkv ko streaming-friendly banao: seek index (Cues) file ke START mein — warna bade (720p/1080p) mkv Telegram/players
+# mein ruk-ruk ke chalte hain, aur seek nahi hota.
+_MKV_FLAGS = ["-cues_to_front", "1"]
+
+
 def _build_segment_filter(segments, manual_shift: float, orig_dur: float, fan_audio_idx: int) -> tuple[str, float]:
     """Har tukde ke liye fan audio ka sahi hissa kaato (promo wala hissa skip), original timeline pe jodo."""
     K = len(segments)
@@ -1090,7 +1097,7 @@ def build_filter(res: SyncResult, manual_shift: float, orig_dur: float, fan_audi
 
 def mux_cmd(orig: str, fan: str, out: str, res: SyncResult, mode: str, manual_shift: float,
             orig_info: dict, fan_audio_idx: int = 0, lang: str = "und", title: str = "Fan Dub",
-            bitrate: str = "192k", channels: int = 2, fan_sr: int = 48000) -> tuple[list, float]:
+            bitrate: str = DEFAULT_ABR, channels: int = 2, fan_sr: int = 48000) -> tuple[list, float]:
     """mode: 'only' (sirf fan dub) | 'both' (original audio + fan dub, fan default)."""
     ff = shutil.which("ffmpeg") or "ffmpeg"
     flt, shift = build_filter(res, manual_shift, orig_info["duration"], fan_audio_idx, fan_sr)
@@ -1104,8 +1111,33 @@ def mux_cmd(orig: str, fan: str, out: str, res: SyncResult, mode: str, manual_sh
             f"-metadata:s:a:{n_orig_a}", f"title={title}", f"-metadata:s:a:{n_orig_a}", f"language={lang}"]
     for i in range(n_orig_a):
         cmd += [f"-disposition:a:{i}", "0"]
-    cmd += [f"-disposition:a:{n_orig_a}", "default", str(out)]
+    cmd += [f"-disposition:a:{n_orig_a}", "default"] + _MKV_FLAGS + [str(out)]
     return cmd, shift
+
+
+def mux_fast_cmd(orig: str, synced_audio: str, out: str, mode: str, orig_info: dict,
+                 lang: str = "hin", title: str = "Fan Dub") -> list:
+    """Doosri quality: pehle quality se nikala hua synced audio (.mka) seedha copy — koi filter / re-encode nahi."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    n_orig_a = len(orig_info["audio"]) if mode == "both" else 0
+    cmd = [ff, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(orig), "-i", str(synced_audio), "-map", "0:v"]
+    if mode == "both":
+        cmd += ["-map", "0:a?"]
+    cmd += ["-map", "1:a:0", "-map", "0:s?", "-map", "0:t?", "-map_chapters", "0", "-c", "copy",
+            f"-metadata:s:a:{n_orig_a}", f"title={title}", f"-metadata:s:a:{n_orig_a}", f"language={lang}"]
+    for i in range(n_orig_a):
+        cmd += [f"-disposition:a:{i}", "0"]
+    cmd += [f"-disposition:a:{n_orig_a}", "default"] + _MKV_FLAGS + [str(out)]
+    return cmd
+
+
+def extract_audio(src: str, audio_index: int, dst: str) -> bool:
+    """Bane hue output se fan-dub audio track (already synced + encoded) bina re-encode ke alag file mein nikalo."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    rc, _o, _e = _popen_wait([ff, "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", f"0:a:{audio_index}",
+                              "-vn", "-sn", "-dn", "-c", "copy", str(dst)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+    return rc == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 10_000
 
 
 def run_mux(cmd: list, timeout: int = 3600, duration: float = 0.0, progress=None) -> None:
@@ -1136,6 +1168,159 @@ def run_mux(cmd: list, timeout: int = 3600, duration: float = 0.0, progress=None
     rc, _out, err = _popen_wait(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, on_line=_on)
     if rc != 0:
         raise SyncError("ffmpeg mux fail: " + (err or b"").decode("utf-8", "ignore")[-400:])
+
+
+
+# ───────────────────────── file health: download / output check + auto-fix ─────────────────────────
+def zero_holes(path: str, block: int = 256 * 1024, min_run: int = 2):
+    """Adhoora (sparse / zero-filled) download pakdo: lagatar `block*min_run` (512KB+) saaf zeros ka hissa asli
+    video/audio data mein nahi hota. Return (holes, zero_mb, first_offset_mb)."""
+    holes = zeros = 0
+    first = None
+    run = 0
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        off = 0
+        while True:
+            b = f.read(block)
+            if not b:
+                break
+            if len(b) == block and b.count(0) == len(b):
+                run += 1
+                zeros += 1
+                if run == min_run:
+                    holes += 1
+                    if first is None:
+                        first = (off - (min_run - 1) * block) / 1048576.0
+            else:
+                run = 0
+            off += len(b)
+    return holes, zeros * block / 1048576.0, first
+
+
+def mkv_cues_front(path: str) -> bool:
+    """mkv mein asli Cues element file ke shuru (pehle 8MB) mein hai? (SeekHead wali entry ko ignore karta hai)"""
+    with open(path, "rb") as f:
+        head = f.read(8 * 1024 * 1024)
+    cid = bytes.fromhex("1C53BB6B")
+    i = head.find(cid)
+    while i != -1:
+        j = i + 4
+        if j < len(head):
+            first = head[j]
+            ln = 1
+            mask = 0x80
+            while ln <= 8 and not (first & mask):
+                ln += 1
+                mask >>= 1
+            if j + ln < len(head) and head[j + ln] in (0xBB, 0xBF):      # Cues ke andar CuePoint (ya ffmpeg ka CRC-32 element)
+                return True
+        i = head.find(cid, i + 1)
+    return False
+
+
+def _packet_pos(path: str, sel: str):
+    ffp = shutil.which("ffprobe") or "ffprobe"
+    rc, out, _e = _popen_wait([ffp, "-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time,pos",
+                               "-of", "csv=p=0", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300)
+    pts = []
+    for ln in (out or b"").decode("utf-8", "ignore").splitlines():
+        a = ln.split(",")
+        if len(a) >= 2 and a[0] not in ("", "N/A") and a[1] not in ("", "N/A"):
+            try:
+                pts.append((float(a[0]), int(a[1])))
+            except ValueError:
+                pass
+    pts.sort()
+    return pts
+
+
+def interleave_gap_mb(path: str, audio_sel: str = "a:0") -> float:
+    """Video aur audio packets file mein kitni door-door hain (MB). Bahut zyada = stream karte waqt ruk-ruk ke chalega."""
+    import bisect
+    v = _packet_pos(path, "v:0")
+    a = _packet_pos(path, audio_sel)
+    if not v or not a:
+        return 0.0
+    vt = [x[0] for x in v]
+    worst = 0
+    for t, pos in a[::max(1, len(a) // 400)]:
+        i = min(bisect.bisect_left(vt, t), len(v) - 1)
+        worst = max(worst, abs(v[i][1] - pos))
+    return worst / 1048576.0
+
+
+def validate_output(path: str, exp_dur: float, audio_idx: int = 0):
+    """Bani hui file ki jaanch. Return (problems, fixable_by_remux, source_bad).
+       problems: list[str] — khaali = sab theek."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    problems: list = []
+    fixable = False
+    source_bad = False
+    info = probe(path)
+    dur = info.get("duration") or 0.0
+    if exp_dur and abs(dur - exp_dur) > max(2.0, exp_dur * 0.01):
+        problems.append(f"duration galat ({dur:.1f}s, honi chahiye {exp_dur:.1f}s)")
+        fixable = True
+    if path.lower().endswith(".mkv") and not mkv_cues_front(path):
+        problems.append("seek index (Cues) file ke end mein — stream karte waqt ruk-ruk ke chalega")
+        fixable = True
+    # container-level (packets padho, decode nahi) — fast
+    rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-c", "copy", "-f", "null", "-"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+    errs = [ln for ln in (e or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
+    if rc != 0 or errs:
+        problems.append(f"container mein {len(errs)} error ({(errs[0] if errs else 'rc=%d' % rc)[:90]})")
+        if len(errs) >= 10:
+            source_bad = True               # data hi kharab — remux se theek nahi hota
+        else:
+            fixable = True
+    gap = interleave_gap_mb(path, f"a:{audio_idx}")
+    gap_limit = max(8.0, os.path.getsize(path) / max(dur, 1.0) * 15 / 1048576.0)     # ~15 sec ka data (high bitrate 1080p ke liye)
+    if gap > gap_limit:
+        problems.append(f"audio/video file mein {gap:.0f}MB door-door (kharab interleave)")
+        fixable = True
+    # audio poora decode (fast)
+    rc, _o, e = _popen_wait([ff, "-nostdin", "-v", "error", "-i", str(path), "-map", f"0:a:{audio_idx}", "-vn", "-f", "null", "-"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=900)
+    ae = [ln for ln in (e or b"").decode("utf-8", "ignore").splitlines() if ln.strip()]
+    if ae:
+        problems.append(f"fan audio decode mein {len(ae)} error")
+        if len(ae) >= 10:
+            source_bad = True
+    # video: 6 jagah 8s ka strict decode
+    if dur > 60 and info.get("video"):
+        bad = 0
+        for fr in (0.04, 0.2, 0.4, 0.6, 0.8, 0.95):
+            t0 = max(0.0, min(dur * fr, dur - 10))
+            rc, out, e = _popen_wait([ff, "-nostdin", "-v", "error", "-ss", f"{t0:.2f}", "-t", "8", "-i", str(path),
+                                      "-map", "0:v:0", "-an", "-sn", "-vf", "fps=2,scale=16:16,format=gray",
+                                      "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+            if rc != 0 or len(out or b"") < 256 * 8 * 2 * 0.6:
+                bad += 1
+        if bad:
+            problems.append(f"video {bad}/6 jagah decode nahi ho raha")
+            source_bad = True
+    return problems, fixable, source_bad
+
+
+def repair_output(path: str) -> bool:
+    """Stream-copy remux: timestamps/interleave/Cues theek. File jagah par hi replace hoti hai."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    tmp = path + ".fix.mkv"
+    rc, _o, _e = _popen_wait([ff, "-nostdin", "-v", "error", "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err",
+                              "-i", str(path), "-map", "0", "-c", "copy", "-max_interleave_delta", "0",
+                              "-avoid_negative_ts", "make_zero"] + _MKV_FLAGS + [tmp],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800)
+    if os.path.isfile(tmp) and os.path.getsize(tmp) > 0.9 * os.path.getsize(path):
+        os.replace(tmp, path)
+        return True
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return False
 
 
 def sanitize_name(name: str) -> str:
