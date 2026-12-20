@@ -318,6 +318,20 @@ def extract_anime_info(filename, metadata, blacklist=None):
             else:
                 anime_name = name
 
+    # Step 4b: Episode PEHLE wala format — "Ep-09 S1 Magical Explorer", "Episode 12 Show Name"
+    # (upar ka parser isme anime naam "Ep" bana deta tha). Sirf tab jab naam Ep/Episode+number se shuru ho
+    # aur uske baad asli title bacha ho.
+    m_lead = re.match(
+        r'^(?:Episode|Ep)\.?[\s\-_]*0*(\d{1,4})(?:v\d)?[\s\-_]+(?:S0*(\d{1,2})(?![A-Za-z0-9])[\s\-_]*)?(.+)$',
+        name, flags=re.IGNORECASE)
+    if m_lead:
+        _lead_name = m_lead.group(3).strip(' .-_')
+        if _lead_name and not re.fullmatch(r'[\d\s.\-_]+', _lead_name) \
+                and not re.match(r'(?:S\d+E\d+|E\d+)\b', _lead_name, re.IGNORECASE):
+            episode = int(m_lead.group(1))
+            season = int(m_lead.group(2)) if m_lead.group(2) else None
+            anime_name = _lead_name
+
     # Step 5: Remaining group brackets remove from end
     anime_name = re.sub(r'\[[^\]]+\]\s*$', '', anime_name).strip()
     anime_name = re.sub(r'\([^\)]+\)\s*$', '', anime_name).strip()

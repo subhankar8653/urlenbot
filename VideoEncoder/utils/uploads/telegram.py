@@ -394,11 +394,18 @@ def build_caption(original_caption, filename, resolution):
     return caption.strip()
 
 
-def build_filename(caption):
+def build_filename(caption, ext='.mp4'):
     name = re.sub(r'[<>:"/\\|?*]', '', caption).strip()
-    if not name.endswith('.mp4'):
-        name = os.path.splitext(name)[0] + '.mp4'
+    if not name.endswith(ext):
+        name = os.path.splitext(name)[0] + ext
     return name
+
+
+def add_caption_tag(caption, tag, ext='.mp4'):
+    """Default caption ke end mein (extension se pehle) ek extra tag lagao — jaise [Fan Dub].
+    'AnimeName S01E09 in Hindi 480p [@SBANIME].mp4' -> 'AnimeName S01E09 in Hindi 480p [@SBANIME] [Fan Dub].mkv'"""
+    base = re.sub(r'\.(mp4|mkv|avi|mov|flv|wmv|ts|m4v|webm)$', '', (caption or '').strip(), flags=re.IGNORECASE).strip()
+    return f"{base} {tag}{ext}" if tag else f"{base}{ext}"
 
 
 async def apply_swap(caption, user_id):
@@ -448,29 +455,41 @@ async def _send_cover_photo(path):
     return sent.photo.file_id
 
 
-async def upload_to_tg(new_file, message, msg, resolution='480'):
+async def upload_to_tg(new_file, message, msg, resolution='480', *, user_id=None,
+                       source_name=None, tag=None, ext=None):
+    """user_id / source_name / tag / ext — sirf /sync (fan dub) ke liye optional:
+         user_id     : message.from_user bot ho sakta hai (callback), isliye asli user ki id
+         source_name : caption isi (original) file ke naam se banao
+         tag         : default caption ke end mein extra tag, jaise "[Fan Dub]"
+         ext         : output extension (".mkv") — warna purana behaviour (.mp4 naam)
+    Baaki sab (caption style, swap, thumbnail, cover, channel upload) bilkul /url jaisa."""
     c_time = time.time()
     filename = os.path.basename(new_file)
 
     # /url, /ddl, /dl jaisi commands caption mein nahi aani chahiye
     # Agar message.text mein command hai toh sirf filename use karo
     raw_text = message.caption or message.text or ''
-    if raw_text.strip().startswith('/'):
+    if source_name:
+        original_caption = os.path.splitext(source_name)[0]
+    elif raw_text.strip().startswith('/'):
         # Command message hai — filename se caption banao
         original_caption = os.path.splitext(filename)[0]
     else:
         original_caption = raw_text or os.path.splitext(filename)[0]
 
-    uid = message.from_user.id
+    uid = user_id or message.from_user.id
     user_blacklist = await db.get_blacklist(uid)
     caption_channel = await get_community_tag(uid, all_names=True)
     caption = smart_caption(original_caption, new_file, resolution, channel=caption_channel, blacklist=user_blacklist)
     caption = await apply_swap(caption, uid)
+    _out_ext = ext or '.mp4'
+    if tag:
+        caption = add_caption_tag(caption, tag, _out_ext)
 
     # Styled caption + rename ke liye PURANA path (anime-info isi se nikalta hai) yaad rakho
     src_path_for_caption = new_file
 
-    new_filename = build_filename(caption)
+    new_filename = build_filename(caption, _out_ext)
     new_path = os.path.join(os.path.dirname(new_file), new_filename)
     try:
         if new_file != new_path:
@@ -498,6 +517,10 @@ async def upload_to_tg(new_file, message, msg, resolution='480'):
                 channel=caption_channel, blacklist=user_blacklist,
             )
             cap_data["genres"] = await caption_style.lookup_genres(cap_data["anime_name"])
+            if tag:
+                _t = tag.strip("[] ")
+                _a = cap_data.get("audio") or "—"
+                cap_data["audio"] = _t if _a == "—" else f"{_a} ({_t})"
             out = caption_style.render_caption_html(style_id, cap_data)
             return await apply_swap(out, uid)
         except Exception as e:

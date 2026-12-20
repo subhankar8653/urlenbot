@@ -124,7 +124,7 @@ def _is_media_msg(m: Message) -> bool:
 
 
 def _parse_args(text: str) -> dict:
-    out = {"lang": "und", "lang_name": "", "shift": 0.0}
+    out = {"lang": "hin", "lang_name": "Hindi", "shift": 0.0}      # default Hindi (channel Hindi dub ka hai); /sync english se badlo
     for tok in (text or "").split()[1:]:
         t = tok.lower().strip()
         if t in _LANGS:
@@ -642,11 +642,14 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         rep += ("\n\n<i>Thoda aage-peeche lage to dobara /sync +0.2 ya /sync -0.2 try karo "
                 "(+ = audio der se, − = audio pehle).</i>")
         prog["text"] = "<b>📤 Uploading...</b>"
-        from .rename import _upload_renamed_file
+        from ..utils.uploads.telegram import upload_to_tg
         stop.set()
         await watcher
         await status.edit("<b>📤 Uploading...</b>", parse_mode=ParseMode.HTML)
-        await _upload_renamed_file(bot, out_path, os.path.basename(out_path), "mkv", uid, orig_message, status)
+        # /url jaisa hi upload: default caption (+ caption style, swap, community tag), saved thumbnail/cover,
+        # auto channel upload — bas caption ke end mein "[Fan Dub]" extra aur file .mkv hi rehti hai
+        await upload_to_tg(out_path, orig_message, status, "OG", user_id=uid,
+                           source_name=os.path.basename(orig), tag="[Fan Dub]", ext=".mkv")
         try:
             await orig_message.reply(rep, parse_mode=ParseMode.HTML)
         except Exception:
