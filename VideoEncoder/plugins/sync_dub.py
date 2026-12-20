@@ -8,6 +8,9 @@ Use:
   3) Bot 2 button dega:
         🎙 Sirf Fan Dub       → original ke saare audio hata ke sirf fan-dub audio (subtitles rahenge)
         ➕ Original + Fan Dub → original audios + fan-dub (fan-dub DEFAULT track)
+  3b) Pehli baar SIRF sabse kam quality (jaise 480p) ki original maangta hai. Sync + upload ke baad poochta hai
+      "baki quality (720p / 1080p...) ke liye bhi karna hai?" — Haan to agli original bhejo, pehle wala sync result
+      reuse hota hai (chhota verify, dobara poora analysis nahi) — Nahi to session band.
   4) Bot offset + speed-farak (25fps PAL jaisa) khud nikalta hai, audio ko shift/tempo karke original
      video+subtitles pe laga ke .mkv bana ke upload kar deta hai.
 
@@ -162,6 +165,60 @@ def _kb():
     ])
 
 
+def _more_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Haan, baki quality bhi", callback_data="snc:more_yes"),
+         InlineKeyboardButton("❌ Nahi, bas", callback_data="snc:more_no")],
+    ])
+
+
+def _quality_label(path: str, info: dict) -> str:
+    """File ke naam se (480p / 720p / 1080p) ya video height se quality ka naam."""
+    m = re.search(r"(?<!\d)(\d{3,4})\s*p(?![a-z])", os.path.basename(path or ""), re.I)
+    if m:
+        return f"{m.group(1)}p"
+    try:
+        h = (info.get("video") or [{}])[0].get("h")
+        if h:
+            return f"{int(h)}p"
+    except Exception:
+        pass
+    return "original"
+
+
+def _drop_orig(sess: dict):
+    """Ek quality ho gayi — uski original + output file hata do (disk bachane ke liye); fan file aur result rakho."""
+    p = sess.get("orig")
+    if p:
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except Exception:
+            pass
+    sess["orig"] = None
+    d = sess.get("workdir")
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+async def _after_success(bot: Client, uid: int, sess: dict):
+    """Ek quality poori — baki quality ke liye poocho."""
+    label = sess.get("last_label") or "ye quality"
+    dl = sess.setdefault("done", [])
+    if label not in dl:
+        dl.append(label)
+    done = ", ".join(dl)
+    _drop_orig(sess)
+    sess["state"], sess["ts"] = "ask_more", time.time()
+    await bot.send_message(
+        uid,
+        f"✅ <b>{label}</b> ho gayi. (Ab tak: {done})\n\n"
+        "Baki quality (jaise 720p / 1080p) ke liye bhi ye fan dub lagana hai?\n"
+        "• <b>Haan</b> — agli quality ki original bhejo, wahi sync use hoga (fast, dobara analysis nahi)\n"
+        "• <b>Nahi</b> — session band",
+        parse_mode=ParseMode.HTML, reply_markup=_more_kb())
+
+
 def _sha1_file(path: str) -> str:
     import hashlib
     h = hashlib.sha1()
@@ -280,20 +337,28 @@ async def sync_cmd(bot: Client, message: Message):
     replied = message.reply_to_message
     if not _is_media_msg(replied):
         if sess and sess.get("state") == "wait_orig":
-            await message.reply("⏳ Fan-dub file mil chuki hai. Ab <b>ORIGINAL</b> file bhejo (video).\n"
+            await message.reply("⏳ Fan-dub file mil chuki hai. Ab <b>sabse kam quality</b> (jaise 480p) ki "
+                                "<b>ORIGINAL</b> file bhejo.\n"
                                 "Cancel: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
+        elif sess and sess.get("state") == "wait_orig_more":
+            await message.reply("⏳ Ab agli quality (720p / 1080p...) ki <b>ORIGINAL</b> file bhejo.\n"
+                                "Cancel / bas karna ho: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
+        elif sess and sess.get("state") == "ask_more":
+            await message.reply("☝️ Upar ke buttons se chuno: baki quality bhi karni hai ya nahi.\n"
+                                "Band karne ke liye: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
         else:
             await message.reply(
                 "🎙 <b>Fan Dub Sync</b>\n\n"
                 "1️⃣ Fan-dub file bhejo → us pe reply karke <code>/sync</code>\n"
-                "2️⃣ Phir <b>original</b> file bhejo\n"
+                "2️⃣ Phir <b>sabse kam quality</b> (jaise 480p) ki <b>original</b> file bhejo\n"
                 "3️⃣ Button se chuno: <b>Sirf Fan Dub</b> ya <b>Original + Fan Dub</b>\n\n"
+                "4️⃣ Ho jaane par bot poochega: baki quality (720p/1080p) bhi karni hai? — Haan to bas unki original bhejte jao\n\n"
                 "Optional: <code>/sync hindi</code> (language tag), <code>/sync +0.3</code> (extra shift)\n"
                 "Cancel: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
         return
 
     # Pehle se fan-dub wait mein hai aur ab doosri file pe reply => ye ORIGINAL hai
-    if sess and sess.get("state") == "wait_orig":
+    if sess and sess.get("state") in ("wait_orig", "wait_orig_more"):
         await _take_original(bot, message, replied, sess)
         return
 
@@ -326,7 +391,9 @@ async def sync_cmd(bot: Client, message: Message):
                 "✅ <b>Fan-dub file mil gayi</b>\n"
                 f"<code>{os.path.basename(path)}</code>\n"
                 f"{_fmt_streams(fi)} • ⏱ {fi['duration'] / 60:.1f} min{extra}\n\n"
-                "Ab <b>ORIGINAL</b> file bhejo (video — jisme subtitles / original audio hain).\n"
+                "Ab <b>sabse kam quality</b> (jaise 480p) ki <b>ORIGINAL</b> file bhejo "
+                "(video — jisme subtitles / original audio hain).\n"
+                "<i>Baki quality (720p/1080p) ka sync ke baad poochunga — abhi sirf ek file bhejo.</i>\n"
                 "<i>Cancel: /sync cancel</i>")
         except asyncio.CancelledError:
             raise
@@ -340,6 +407,8 @@ async def sync_cmd(bot: Client, message: Message):
 
 async def _take_original(bot: Client, message: Message, media: Message, sess: dict):
     uid = message.from_user.id
+    more = sess.get("state") == "wait_orig_more"          # 2nd/3rd quality — pehle wala sync reuse hoga
+    prev_state = sess.get("state")
     sess["state"], sess["ts"] = "dl_orig", time.time()
     status = await message.reply("<b>⬇️ Original file download ho rahi hai...</b>", parse_mode=ParseMode.HTML)
 
@@ -348,7 +417,7 @@ async def _take_original(bot: Client, message: Message, media: Message, sess: di
             path = await _download(bot, media, pm)
             if not path:
                 await _say(pm, "❌ Original download fail hua.")
-                sess["state"] = "wait_orig"
+                sess["state"] = prev_state
                 return
             # download ka 100% "Finalizing" message turant badlo — user ko dikhe ki agla step chal raha hai
             await _say(pm, "✅ <b>Original download complete</b>\n🔍 File check ho rahi hai (video / audio / subtitles)...")
@@ -359,7 +428,24 @@ async def _take_original(bot: Client, message: Message, media: Message, sess: di
                     os.remove(path)
                 except Exception:
                     pass
-                sess["state"] = "wait_orig"
+                sess["state"] = prev_state
+                return
+            if more:
+                label = _quality_label(path, oi)
+                sess["orig"], sess["orig_info"], sess["state"], sess["ts"] = path, oi, "running", time.time()
+                sess["last_label"] = label
+                await _say(pm, f"✅ <b>{label}</b> original mil gayi — pehle wala sync use ho raha hai...")
+                ok = await _do_sync(bot, uid, sess, sess["mode"], pm, media)
+                if ok:
+                    await _after_success(bot, uid, sess)
+                else:
+                    _drop_orig(sess)
+                    sess["state"], sess["ts"] = "wait_orig_more", time.time()
+                    try:
+                        await bot.send_message(uid, "↩️ Is quality mein dikkat aayi. Dobara original bhejo, ya "
+                                                    "<code>/sync cancel</code> se band karo.", parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
                 return
             sess["orig"], sess["orig_info"], sess["state"], sess["ts"] = path, oi, "choose", time.time()
             sess["msg"] = pm
@@ -377,10 +463,11 @@ async def _take_original(bot: Client, message: Message, media: Message, sess: di
                 "• <b>Original + Fan Dub</b> — dono, fan dub default",
                 reply_markup=_kb())
         except asyncio.CancelledError:
+            _cleanup(_SYNC.pop(uid, {}))
             raise
         except Exception as e:
             LOGGER.error(f"[Sync] original step error: {e}", exc_info=True)
-            sess["state"] = "wait_orig"
+            sess["state"] = prev_state
             await _say(pm, f"❌ Original file ka step fail: <code>{e}</code>\n<i>Dobara original bhejo.</i>")
 
     await job_ctl.run_cancelable(status, uid, "Sync (download)", _body)
@@ -392,7 +479,7 @@ async def sync_original_input(bot: Client, message: Message):
     if not message.from_user:
         raise ContinuePropagation
     sess = _SYNC.get(message.from_user.id)
-    if not sess or sess.get("state") != "wait_orig" or not _is_media_msg(message):
+    if not sess or sess.get("state") not in ("wait_orig", "wait_orig_more") or not _is_media_msg(message):
         raise ContinuePropagation
     await _take_original(bot, message, message, sess)
     raise StopPropagation
@@ -404,6 +491,29 @@ async def sync_cb(bot: Client, cb: CallbackQuery):
     uid = cb.from_user.id
     sess = _SYNC.get(uid)
     act = cb.data.split(":")[1]
+    if act in ("more_yes", "more_no"):
+        if not sess or sess.get("state") != "ask_more":
+            await cb.answer("Session khatam ho chuka hai. /sync se dobara shuru karo.", show_alert=True)
+            return
+        if act == "more_no":
+            done = ", ".join(sess.get("done") or [])
+            _cleanup(_SYNC.pop(uid, {}))
+            await cb.answer("Done")
+            try:
+                await cb.message.edit(f"✅ Sab ho gaya ({done}). Session band.")
+            except Exception:
+                pass
+            return
+        sess["state"], sess["ts"] = "wait_orig_more", time.time()
+        await cb.answer()
+        try:
+            await cb.message.edit(
+                "📥 Ab agli quality ki <b>ORIGINAL</b> file bhejo (jaise 720p / 1080p).\n"
+                "Ek-ek karke bhejo — har ek ke baad poochunga. Pehle wala sync use hoga, isliye fast hoga.\n"
+                "<i>Bas karna ho: /sync cancel</i>", parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
     if not sess or sess.get("state") != "choose":
         await cb.answer("Session khatam ho chuka hai. /sync se dobara shuru karo.", show_alert=True)
         return
@@ -417,16 +527,25 @@ async def sync_cb(bot: Client, cb: CallbackQuery):
         return
     mode = "only" if act == "only" else "both"
     sess["state"] = "running"
+    sess["mode"] = mode
+    sess["last_label"] = _quality_label(sess.get("orig") or "", sess.get("orig_info") or {})
     await cb.answer("Sync shuru...")
     status = cb.message
     orig_msg = cb.message.reply_to_message or cb.message
+    ok = False
 
     async def _body(pm):
-        await _do_sync(bot, uid, sess, mode, pm, orig_msg)
+        nonlocal ok
+        ok = await _do_sync(bot, uid, sess, mode, pm, orig_msg)
 
     try:
         await job_ctl.run_cancelable(status, uid, "Sync", _body)
-    finally:
+    except BaseException:
+        _cleanup(_SYNC.pop(uid, {}))
+        raise
+    if ok and _SYNC.get(uid) is sess:
+        await _after_success(bot, uid, sess)
+    else:
         _cleanup(_SYNC.pop(uid, {}))
 
 
@@ -473,7 +592,20 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         def _prog(t):
             prog["text"] = f"<b>{t}</b>"
 
-        res = await _bg(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
+        res, reused = None, False
+        prev = sess.get("res")
+        if prev is not None:
+            ok_reuse, why = await _bg(AS.verify_reuse, orig, fan, prev, 0, sess.get("f_idx", f_idx),
+                                      sess.get("ref_dur", 0.0), AS.DEFAULT_LAG_MAX, _prog)
+            lg.add(f"reuse check: {ok_reuse} ({why})")
+            if ok_reuse:
+                res, reused = prev, True
+                f_idx = sess.get("f_idx", f_idx)
+            else:
+                prog["text"] = f"<b>⚠️ Pehle wala sync is file pe fit nahi ({why}) — naya analysis kar raha hoon...</b>"
+        if res is None:
+            res = await _bg(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
+        sess["res"], sess["f_idx"], sess["ref_dur"] = res, f_idx, oi["duration"]
 
         title = f"Fan Dub ({args['lang_name']})" if args["lang_name"] else "Fan Dub"
         stem = AS.sanitize_name(os.path.splitext(os.path.basename(orig))[0])
@@ -496,8 +628,10 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
             res.warnings.append(f"Output chhota hai ({oi2['duration'] / 60:.1f} vs {oi['duration'] / 60:.1f} min)")
 
         win_txt = "\n".join(f"  • {w.center / 60:.1f} min: {w.lag:+.3f}s ({w.method}, match {w.score:.2f})" for w in res.windows)
+        label = sess.get("last_label") or ""
         rep = (
-            f"✅ <b>Sync ho gaya</b>\n"
+            f"✅ <b>Sync ho gaya</b>" + (f" — <b>{label}</b>" if label else "")
+            + ("\n♻️ Pehle wale sync ka result reuse hua (verify OK)" if reused else "") + "\n"
             f"⏱ Offset: <b>{res.c:+.3f}s</b>"
             + (f" • Speed: <b>{res.a:.5f}x</b>" if res.drift else "")
             + (f" • Extra: <b>{args['shift']:+.2f}s</b>" if args["shift"] else "")
@@ -517,6 +651,7 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
             await orig_message.reply(rep, parse_mode=ParseMode.HTML)
         except Exception:
             await bot.send_message(uid, rep, parse_mode=ParseMode.HTML)
+        return True
     except asyncio.CancelledError:
         raise
     except AS.SyncError as e:
@@ -525,6 +660,7 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         await _say(status, f"❌ <b>Sync fail:</b> {e}\n\n📎 Poora log file bhej raha hoon (wajah dekhne ke liye).")
         if str(e) != "Cancelled":
             await _send_log(bot, uid, lg, sess, str(e))
+        return False
     except Exception as e:
         import traceback
         LOGGER.error(f"[Sync] error: {e}", exc_info=True)
@@ -532,6 +668,7 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         lg.add("EXCEPTION: " + traceback.format_exc())
         await _say(status, f"❌ Sync error: <code>{e}</code>\n\n📎 Poora log file bhej raha hoon.")
         await _send_log(bot, uid, lg, sess, f"{type(e).__name__}: {e}")
+        return False
     finally:
         stop.set()
         try:

@@ -947,6 +947,57 @@ def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
     return [tuple(x) for x in out], info, warns
 
 
+
+def lag_for(res, T: float) -> float:
+    """Original ke time T pe fan_t - T (segments / tempo dono ka hisaab)."""
+    segs = getattr(res, "segments", None) or []
+    if segs:
+        for s0, s1, c in segs:
+            if s0 <= T < s1:
+                return c
+        return segs[-1][2] if T >= segs[-1][1] else segs[0][2]
+    return res.lag_at(T)
+
+
+def verify_reuse(orig: str, fan: str, res: SyncResult, orig_audio_idx: int, fan_audio_idx: int,
+                 ref_dur: float, lag_max: float = DEFAULT_LAG_MAX, progress=None):
+    """Doosri quality ki original file pe PEHLE nikala hua sync result dobara kaam karega ya nahi — 2 jagah chhota check.
+    Return (ok, detail). ok=False ho to poora analyze() chalana chahiye."""
+    oi, fi = probe(orig), probe(fan)
+    od, fd = oi["duration"], fi["duration"]
+    if od < 30 or fd < 30:
+        return False, "duration nahi mili"
+    if ref_dur and abs(od - ref_dur) > 1.0:
+        return False, f"lambai alag ({od:.1f}s vs {ref_dur:.1f}s)"
+    has_ov = bool(oi["video"]) and bool(fi["video"])
+    has_oa = bool(oi["audio"]) and bool(fi["audio"])
+    if not (has_ov or has_oa):
+        return False, "video/audio nahi mila"
+    win = 40.0
+    pts = []
+    segs = getattr(res, "segments", None) or []
+    if segs:
+        longest = sorted(segs, key=lambda x: x[1] - x[0], reverse=True)[:2]
+        pts = [0.5 * (a + b) for a, b, _c in sorted(longest)]
+    if len(pts) < 2:
+        pts = [od * 0.3, od * 0.75]
+    for n, T in enumerate(pts, 1):
+        _check_cancel()
+        if progress:
+            progress(f"♻️ Pehle wale sync ka result check ho raha hai ({n}/{len(pts)})...")
+        st = min(max(5.0, T - win / 2), max(5.0, od - win - 2))
+        cands = _win(orig, fan, orig_audio_idx, fan_audio_idx, st, win, lag_max, fd, (res.a,), has_ov, has_oa)
+        if not cands:
+            return False, f"{st / 60:.1f} min pe signal nahi bana"
+        best = max(cands, key=lambda c: c[2] + c[3])
+        center = st + win / 2
+        exp = lag_for(res, center)
+        log(f"verify_reuse @{center:.0f}s: found lag={best[1]:+.3f}s expected={exp:+.3f}s score={best[2]:.2f} margin={best[3]:.2f} {best[4]}")
+        if best[2] < 0.30 or abs(best[1] - exp) > 0.15:
+            return False, f"{center / 60:.1f} min pe offset match nahi ({best[1]:+.2f}s vs {exp:+.2f}s)"
+    return True, "ok"
+
+
 # ───────────────────────── mux ─────────────────────────
 _ATEMPO_CACHE: dict = {}
 
