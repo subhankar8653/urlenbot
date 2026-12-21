@@ -974,6 +974,10 @@ async def _episode_quality_poller_impl(
         _poll_prog["live_txt"] = _live_txt
         _live_ups: dict = {}              # quality -> upload slot (uska bar channel pe dikhega)
 
+        def _tmx() -> str:        # scan ka time-breakdown (⏱) — kahan kitna waqt gaya
+            _t = _poll_prog.get("timing_txt")
+            return f"\n⏱ {_t}" if _t else ""
+
         async def _dl_status_updater():
             # Card pe SIRF download progress bar (source / link / scan kuch nahi)
             from ..utils.display_progress import _make_bar, humanbytes, TimeFormatter
@@ -1009,7 +1013,7 @@ async def _episode_quality_poller_impl(
                         eta = (total - live) / spd if spd > 0 else 0
                         _live_txt["dl"] = f"⬇️ **Downloading**\n`{_make_bar(pct)}` **{pct:.1f}%**"
                         await status_msg.edit(
-                            f"{_chk()}\n"
+                            f"{_chk()}{_tmx()}\n"
                             f"⬇️ **Downloading**\n"
                             f"`{_make_bar(pct)}` **{pct:.1f}%**\n"
                             f"📦 `{humanbytes(live)}` / `{humanbytes(total)}`\n"
@@ -1018,7 +1022,7 @@ async def _episode_quality_poller_impl(
                     else:
                         _live_txt["dl"] = "⬇️ **Downloading**"
                         await status_msg.edit(
-                            f"{_chk()}\n"
+                            f"{_chk()}{_tmx()}\n"
                             f"⬇️ **Downloading**\n"
                             f"📦 `{humanbytes(live)}` • 🚀 `{humanbytes(spd)}/s`"
                         )

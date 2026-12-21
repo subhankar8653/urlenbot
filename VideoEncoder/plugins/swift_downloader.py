@@ -123,6 +123,14 @@ def _make_driver(dl_dir: str, fast: bool = False):
     options.add_argument("--enable-javascript")
     options.add_argument("--allow-running-insecure-content")
     options.add_argument("--disable-crash-reporter")
+    # Headless tab "background/occluded" maan ke JS timers throttle na ho (site ka countdown/button reveal slow na pade)
+    options.add_argument("--disable-background-timer-throttling")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions")
+    options.add_argument("--disable-component-update")
+    options.add_argument("--disable-client-side-phishing-detection")
+    options.add_argument("--no-pings")
     # Shared memory limit increase — renderer timeout fix
     options.add_argument("--shm-size=2gb")
     options.add_argument(
@@ -190,7 +198,7 @@ def _make_driver(dl_dir: str, fast: bool = False):
     else:
         driver = webdriver.Chrome(options=options)
     # Page load timeout badha diya — slow Railway server ke liye
-    driver.set_page_load_timeout(30 if fast else 90)
+    driver.set_page_load_timeout(FAST_LOAD_TIMEOUT if fast else 90)
     driver.set_script_timeout(30)
 
     try:
@@ -643,6 +651,38 @@ def _fast_download_link(href: str, dl_dir: str, quality: str, referer: str, cook
         return None
 
 
+# fast mode mein page-load ka max wait. Pehle 30s tha aur timeout ko "fail" maanke page DOBARA load hota tha
+# (3 attempts) => ad-heavy page pe 30-40s sirf driver.get() mein chale jaate the, jabki 360p/720p/1080p buttons
+# page pe kab ke aa chuke hote the. Ab timeout = "page abhi load ho raha hai" — seedha button-scan pe jao.
+FAST_LOAD_TIMEOUT = 8
+
+
+def _is_timeout_exc(e: Exception) -> bool:
+    return type(e).__name__ == "TimeoutException" or "timeout" in str(e).lower() and "renderer" not in str(e).lower()
+
+
+def _open_page(driver, url: str, fast: bool) -> bool:
+    """Page kholo. fast mode: load-timeout (FAST_LOAD_TIMEOUT s) = kaafi — page background mein load hota rahe,
+    scan loop JS se buttons khud pakad lega. Return True = aage badho."""
+    if fast:
+        try:
+            driver.set_page_load_timeout(FAST_LOAD_TIMEOUT)
+        except Exception:
+            pass
+    for attempt in range(3):
+        try:
+            driver.get(url)
+            LOGGER.info(f"[Swift] Page load OK (attempt {attempt + 1})")
+            return True
+        except Exception as e:
+            if fast and _is_timeout_exc(e):
+                LOGGER.info(f"[Swift] Page {FAST_LOAD_TIMEOUT}s mein poora load nahi hua — reload nahi, seedha button scan")
+                return True
+            LOGGER.warning(f"[Swift] Page load attempt {attempt + 1} failed: {e}")
+            time.sleep(1 if fast else 5)
+    return False
+
+
 def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_filter: str = None,
                          fast: bool = False, reuse_driver=None, progress: dict = None,
                          on_file=None) -> dict:
@@ -678,6 +718,7 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
     progress["phase"] = "scan"
     progress.setdefault("dls", {})
 
+    _t0 = time.time()
     try:
         if reuse_driver is not None:
             if _adopt_driver(reuse_driver, dl_dir):
@@ -692,17 +733,10 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
             _jb.drivers.append(driver)
         LOGGER.info(f"[Swift] Opening: {swift_url}")
 
-        # Page load with retry — renderer timeout se bachne ke liye
-        loaded = False
-        for attempt in range(3):
-            try:
-                driver.get(swift_url)
-                loaded = True
-                LOGGER.info(f"[Swift] Page load OK (attempt {attempt+1})")
-                break
-            except Exception as e:
-                LOGGER.warning(f"[Swift] Page load attempt {attempt+1} failed: {e}")
-                time.sleep(1 if fast else 5)
+        _t_drv = time.time()
+        # Page load with retry — renderer timeout se bachne ke liye (fast mode: timeout = reload nahi, scan pe jao)
+        loaded = _open_page(driver, swift_url, fast)
+        _t_get = time.time()
 
         if not loaded:
             result["error"] = "Page load 3 baar fail hua — Chrome renderer timeout"
@@ -743,9 +777,14 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
             return result
 
         # ── STEP 2: Visible links collect karo ──
+        _t_gate = time.time()
         _close_popups(driver, main)
         download_links = _collect_visible_links(driver)
         LOGGER.info(f"[Swift] Total visible links collected: {len(download_links)}")
+        _t_col = time.time()
+        progress["timing_txt"] = (f"Scan {_t_col - _t0:.1f}s (chrome {_t_drv - _t0:.1f} • page {_t_get - _t_drv:.1f} "
+                                  f"• buttons {_t_gate - _t_get:.1f} • links {_t_col - _t_gate:.1f})")
+        LOGGER.info(f"[Swift] ⏱ {progress['timing_txt']}")
 
         if fast:
             # Sirf quality-labelled links — nav/ad anchors ko top-4 slot lene se roko
