@@ -388,6 +388,37 @@ def _audio_from_text(text: str) -> str:
     return "unknown"
 
 
+# ── Movie page pehchaan ──
+# "Ray Gunn (2026) Movie Hindi – Tamil – Telugu Dubbed" jaise page par episode/special jaisa kuch hota nahi, par
+# sidebar / "related posts" ke links ("... Special 1") ya extra <p> blocks se galat SP1/SP2 ban jaate the aur
+# movie ka download button gayab ho jaata tha. Title/URL/"MOVIES (n)" se movie pehchano.
+def _looks_like_movie(soup, title: str, page_url: str = "") -> bool:
+    t = f"{title or ''} {page_url or ''}".lower()
+    if re.search(r"(?<![a-z])movie(?![a-z])", t) or re.search(r"[-/]movies?[-/]", (page_url or "").lower()):
+        return True
+    try:
+        return bool(re.search(r"\bMOVIES\s*\(\s*\d+\s*\)", soup.get_text(" ", strip=True)))
+    except Exception:
+        return False
+
+
+_JUNK_CLS_RE = re.compile(r"related|recommend|sidebar|popular|trending|slider|carousel|navbar|comment", re.I)
+
+
+def _in_junk_container(a) -> bool:
+    """Anchor sidebar / related-posts / header / footer / nav ke andar hai? (generic fallback mein bogus items ka source)"""
+    for par in a.parents:
+        nm = getattr(par, "name", None)
+        if nm in ("aside", "footer", "nav", "header"):
+            return True
+        attrs = getattr(par, "attrs", None) or {}
+        cls = attrs.get("class") or []
+        cls = " ".join(cls) if isinstance(cls, (list, tuple)) else str(cls)
+        if _JUNK_CLS_RE.search(cls) or _JUNK_CLS_RE.search(str(attrs.get("id") or "")):
+            return True
+    return False
+
+
 def _generic_items(soup):
     """
     Page ke saare <a> links scan karo; jis link ke text (ya chhote parent text) mein
@@ -399,6 +430,8 @@ def _generic_items(soup):
     for a in soup.find_all("a", href=True):
         href = (a.get("href") or "").strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        if _in_junk_container(a):
             continue
         text = a.get_text(" ", strip=True) or (a.get("title") or "")
         kind, num, season = _match_item_ext(text)
@@ -498,6 +531,13 @@ def discover_items(page_url: str):
 
         seen.add(key)
         items.append({"kind": kind, "num": num, "wmq_link": best["href"]})
+
+    # ── MOVIE page: asli "Episode N" koi nahi (sirf bogus Special/OVA ya kuch nahi) => seedha Movie button ──
+    if _looks_like_movie(soup, title, page_url) and not any(it["kind"] == "EP" for it in items) and len(items) <= 3:
+        _best = _best_link(_find_wmq_links(soup))
+        if _best:
+            return {"title": title, "season": season, "mode": "movie",
+                    "items": [{"kind": "MOVIE", "num": 0, "label": "Movie", "wmq_link": _best["href"]}]}
 
     if not items:
         # ── Generic fallback ── "Erased S01E01 Fandub" jaise link-text wale pages

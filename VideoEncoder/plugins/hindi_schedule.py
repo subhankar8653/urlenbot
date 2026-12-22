@@ -150,23 +150,24 @@ def should_post(now: datetime, cfg: dict) -> bool:
 
 
 # ───────────────────────── scraping (Selenium) ─────────────────────────
-_JS_CLICK_DAY = """
+_JS_CLICK_DAY = r"""
 const label = arguments[0];
 const vis = e => e.offsetParent !== null;
 // purana layout: tab ka text bilkul "Mon"/"Tue"...
 let c = [...document.querySelectorAll('button,a,div,span,li')].filter(e =>
   e.children.length <= 2 && e.innerText && e.innerText.trim() === label && vis(e));
-// naya layout: tab ka text "Wed\n16 Dec\n2 releases" — din ke naam se shuru + 'release' likha ho
+// naya layout: tab ka text "Wed / 16 Dec / 2 releases" (3 lines) - din ke naam se shuru + 'release' likha ho
 if (!c.length) {
   c = [...document.querySelectorAll('button,a,li,div')].filter(e => {
     const t = (e.innerText || '').trim();
     return vis(e) && t.length < 60 && new RegExp('^' + label + '\\b', 'i').test(t) && /release/i.test(t);
   });
-  c.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);   # sabse chhota (andar wala) element
+  // sabse chhota (andar wala) element
+  c.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
 }
 if (!c.length) return false;
 c[0].click(); return true;
-""".replace("#", "//")
+"""
 
 _JS_SCROLL = """
 window.scrollTo(0, document.body.scrollHeight);

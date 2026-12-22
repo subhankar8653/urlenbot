@@ -651,6 +651,15 @@ def discover_hindi(page_url: str) -> dict:
         else:
             skipped.setdefault(key, [l["audio"] for l in links])
 
+    # MOVIE page: asli Episode koi nahi (bogus Special/OVA ya kuch nahi) => seedha Movie (language heading ke hisaab se)
+    if rd._looks_like_movie(soup, title, page_url) and not any(i["kind"] == "EP" for i in items) and len(items) <= 3:
+        _links = _movie_links(soup)
+        if _links:
+            _wmq, _mir = _payload(_choose_group(_links, title))
+            if _wmq or _mir:
+                return {"title": title, "season": season, "mode": "movie", "skipped": [],
+                        "items": [{"kind": "MOVIE", "num": 0, "label": "Movie", "wmq_link": _wmq, "mirrors": _mir}]}
+
     if not items:                                   # generic "S01E05 Fandub" style pages (sirf WMQ)
         found, gseason = rd._generic_items(soup)
         for key, links in found.items():
