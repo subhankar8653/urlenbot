@@ -22,6 +22,7 @@ import glob
 import os
 import shutil
 import re
+import threading
 import time
 import uuid
 
@@ -683,6 +684,23 @@ def _open_page(driver, url: str, fast: bool) -> bool:
     return False
 
 
+_SCAN_HARD_LIMIT = int(os.getenv("SWIFT_SCAN_LIMIT", "90"))     # chrome/page/link-scan max (sec)
+_DL_START_LIMIT = 45        # browser download itni der mein shuru hi na ho => chhodo
+_DL_STALL_LIMIT = 90        # browser download itni der tak na badhe => chhodo
+
+
+def _dir_bytes(dl_dir: str) -> int:
+    """dl_dir ki (chrome profile chhod ke) files ka total size."""
+    total = 0
+    for f in glob.glob(os.path.join(dl_dir, "*")):
+        try:
+            if os.path.isfile(f):
+                total += os.path.getsize(f)
+        except OSError:
+            pass
+    return total
+
+
 def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_filter: str = None,
                          fast: bool = False, reuse_driver=None, progress: dict = None,
                          on_file=None) -> dict:
@@ -708,6 +726,8 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
     """
     driver = None
     result = {"files": [], "qualities": [], "error": None}
+    watchdog = None
+    hung = threading.Event()
 
     # ── Scan constants ──
     SCAN_INTERVAL = 0.25 if fast else 1        # seconds between each scan
@@ -734,6 +754,18 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
         LOGGER.info(f"[Swift] Opening: {swift_url}")
 
         _t_drv = time.time()
+
+        # Chrome kabhi kisi command par atak jaata hai (card ghanton "scan ho rahi" dikhata tha) — limit ke baad
+        # driver maar do, agla check fresh Chrome se hoga.
+        def _abort(d=driver):
+            hung.set()
+            LOGGER.warning(f"[Swift] scan {_SCAN_HARD_LIMIT}s se atka — Chrome band kar raha hoon")
+            _kill_driver_tree(d)
+
+        watchdog = threading.Timer(_SCAN_HARD_LIMIT if fast else max(_SCAN_HARD_LIMIT, 300), _abort)
+        watchdog.daemon = True
+        watchdog.start()
+        progress["step"] = "Page khul raha hai..."
         # Page load with retry — renderer timeout se bachne ke liye (fast mode: timeout = reload nahi, scan pe jao)
         loaded = _open_page(driver, swift_url, fast)
         _t_get = time.time()
@@ -746,6 +778,7 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
         _close_popups(driver, main)
 
         # ── STEP 1: 360p gate — har 1 second pe scan karo ──
+        progress["step"] = "360p button dhundh raha hoon..."
         LOGGER.info("[Swift] Starting 360p scan loop (max 20s)...")
         found_360p = False
         for scan_num in range(1, SCAN_MAX_TRIES + 1):
@@ -777,6 +810,7 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
             return result
 
         # ── STEP 2: Visible links collect karo ──
+        progress["step"] = "Download links nikaal raha hoon..."
         _t_gate = time.time()
         _close_popups(driver, main)
         download_links = _collect_visible_links(driver)
@@ -955,6 +989,7 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
         # ── STEP 5: Downloads complete hone ka wait ──
         # (fast-downloaded files upar hi confirm ho chuke hain — sirf browser
         #  se trigger hui fallback downloads ke liye polling chahiye)
+        watchdog.cancel()                  # scan poora — aage download ka apna stall-check hai
         LOGGER.info("[Swift] Waiting for downloads to complete...")
         start = time.time()
         expected = max(len(result["qualities"]) - len(fast_downloaded_files), 0)
@@ -965,6 +1000,9 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
         else:
             _reported = set(fast_downloaded_files)
             _reported_q = {_quality_from(os.path.basename(_f)) for _f in fast_downloaded_files}
+            _base = _last = _dir_bytes(dl_dir)
+            _moved_at = time.time()
+            _started = False
             while True:
                 if (progress.get("cancel") is not None) and progress["cancel"].is_set():
                     raise RuntimeError("cancelled")
@@ -987,6 +1025,16 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
 
                 LOGGER.info(f"[Swift] Done={len(done)}, InProg={len(in_prog)}, Elapsed={elapsed}s")
 
+                _now_b = _dir_bytes(dl_dir)
+                if _now_b != _last:
+                    _last, _moved_at = _now_b, time.time()
+                    _started = _started or _now_b > _base
+                progress["step"] = f"Browser se download ho raha hai: {max(_now_b - _base, 0) / 1048576:.0f} MB"
+                _idle = time.time() - _moved_at
+                if _idle > (_DL_STALL_LIMIT if (_started or in_prog) else _DL_START_LIMIT):
+                    LOGGER.warning(f"[Swift] browser download {_idle:.0f}s se ruka — chhod raha hoon")
+                    break
+
                 if len(done) >= expected and not in_prog:
                     break
                 if elapsed > 5 and len(done) >= 1 and not in_prog:
@@ -1003,6 +1051,10 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
         result["error"] = str(e)
         LOGGER.error(f"[Swift] Error: {e}")
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        if hung.is_set() and not result["files"]:
+            result["error"] = f"Page scan {_SCAN_HARD_LIMIT}s mein poora nahi hua — dobara check hoga"
         _kill_driver_tree(driver)
         # /toono se aaya (rti-style) driver ka disposable profile dir bhi saaf karo
         _pd = getattr(driver, "_suhani_profile_dir", None) if driver else None

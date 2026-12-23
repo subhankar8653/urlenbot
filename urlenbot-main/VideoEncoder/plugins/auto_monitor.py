@@ -991,7 +991,9 @@ async def _episode_quality_poller_impl(
                         if _live_txt["dl"]:      # download ho chuka — channel pe 100% bar rehne do
                             _live_txt["dl"] = f"⬇️ **Downloading**\n`{_make_bar(100)}` **100.0%**"
                             continue
-                        await status_msg.edit(f"{_chk()}\n🔎 Qualities scan ho rahi hain...")
+                        await status_msg.edit(
+                            f"{_chk()}\n🔎 {_poll_prog.get('step') or 'Qualities scan ho rahi hain...'}\n"
+                            f"⏱ {int(time.time() - _t0)}s")
                         continue
                     live, fin, total = 0, 0, 0
                     for d in dls:
