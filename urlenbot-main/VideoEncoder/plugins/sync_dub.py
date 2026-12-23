@@ -128,7 +128,9 @@ def _parse_args(text: str) -> dict:
     out = {"lang": "hin", "lang_name": "Hindi", "shift": 0.0, "abr": AS.DEFAULT_ABR}      # default Hindi (channel Hindi dub ka hai); /sync english se badlo
     for tok in (text or "").split()[1:]:
         t = tok.lower().strip()
-        if t in _LANGS:
+        if AS.parse_cut(t):                                    # /sync cut=10:05-12:20 (fan file ka time)
+            out.setdefault("cuts", []).append(AS.parse_cut(t))
+        elif t in _LANGS:
             out["lang"], out["lang_name"] = _LANGS[t]
         elif re.fullmatch(r"[+-]\d+(?:\.\d+)?", t):
             out["shift"] = float(t)
@@ -373,6 +375,7 @@ async def sync_cmd(bot: Client, message: Message):
                 "4️⃣ Ho jaane par bot poochega: baki quality (720p/1080p) bhi karni hai? — Haan to bas unki original bhejte jao\n\n"
                 "Optional: <code>/sync hindi</code> (language tag), <code>/sync +0.3</code> (extra shift), "
                 "<code>/sync 64k</code> (fan audio bitrate — default 96k, chhota = file halki)\n"
+                "Promo / song haath se kaatna ho (fan file ka time): <code>/sync cut=10:05-12:20</code>\n"
                 "Cancel: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
         return
 
@@ -627,6 +630,8 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
             prog["text"] = f"<b>{t}</b>"
 
         res = await _bg(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
+        if args.get("cuts"):
+            res = AS.apply_cuts(res, args["cuts"], oi["duration"])
         new_state = (res, f_idx, oi["duration"])          # sess mein tabhi likhenge jab poora kaam theek ho jaye
 
         title = f"Fan Dub ({args['lang_name']})" if args["lang_name"] else "Fan Dub"
@@ -678,6 +683,10 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
             + (f" • Extra: <b>{args['shift']:+.2f}s</b>" if args["shift"] else "")
             + f"\n🎯 Confidence: <b>{res.confidence:.2f}</b> ({res.method})\n{win_txt}"
         )
+        for s0, s1, c in res.segments:
+            rep += (f"\n🧩 video {int(s0 // 60)}:{int(s0 % 60):02d}–{int(s1 // 60)}:{int(s1 % 60):02d} ← fan "
+                    f"{int(max(0, s0 + c) // 60)}:{int(max(0, s0 + c) % 60):02d} se")
+        rep += f"\n🔧 Sync engine {AS.ENGINE}"
         if res.warnings:
             rep += "\n⚠️ " + "\n⚠️ ".join(res.warnings)
         rep += ("\n\n<i>Thoda aage-peeche lage to dobara /sync +0.2 ya /sync -0.2 try karo "

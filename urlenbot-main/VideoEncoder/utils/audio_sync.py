@@ -1013,6 +1013,47 @@ def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
 
 
 
+ENGINE = "r32"           # report mein dikhta hai — pata chale bot par kaunsa code chal raha hai
+
+
+def parse_cut(tok: str):
+    """'cut=10:05-12:20' -> (605.0, 740.0) fan file ke time (sec); galat ho to None."""
+    m = re.fullmatch(r"cut=((?:\d+:){0,2}\d+(?:\.\d+)?)-((?:\d+:){0,2}\d+(?:\.\d+)?)", tok)
+    if not m:
+        return None
+
+    def _sec(x):
+        t = 0.0
+        for p in x.split(":"):
+            t = t * 60 + float(p)
+        return t
+
+    a, b = _sec(m.group(1)), _sec(m.group(2))
+    return (a, b) if b > a else None
+
+
+def apply_cuts(res, cuts, od: float):
+    """User ke bataye fan-dub hisse (fan file ke time) hatao. Shuru ka offset auto wala, baaki sab cuts se banta hai."""
+    lag = res.segments[0][2] if res.segments else res.c
+    first, prev, segs, used = lag, 0.0, [], []
+    for fs, fe in sorted(cuts):
+        T = fs - lag                      # original ka wo time jahan ye hissa fan mein shuru hota hai
+        if T <= prev or T >= od:
+            continue
+        segs.append((prev, T, lag))
+        lag += fe - fs
+        prev = T
+        used.append((fs, fe))
+    segs.append((prev, od, lag))
+    res.a, res.c, res.drift = 1.0, first, False
+    res.segments = segs if len(segs) > 1 else []
+    res.windows = []
+    res.warnings = [f"Manual cut: fan {int(a // 60)}:{a % 60:04.1f} – {int(b // 60)}:{b % 60:04.1f} hataya" for a, b in used]
+    if len(used) < len(cuts):
+        res.warnings.append("Kuch cut= range episode ke bahar / overlap thi — ignore ki")
+    return res
+
+
 def lag_for(res, T: float) -> float:
     """Original ke time T pe fan_t - T (segments / tempo dono ka hisaab)."""
     segs = getattr(res, "segments", None) or []
