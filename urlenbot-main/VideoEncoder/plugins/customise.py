@@ -1,0 +1,568 @@
+"""
+customise.py
+=============
+/Customise (alias: /customise, /customize) — auto-upload se related SAARI
+customization commands (caption style, update-post style, thumbnail band
+style, how-to-get-link, update-post buttons, update-post list, update
+channels) ka ek hi central button-menu / hub.
+
+Client ko ab yeh yaad rakhne ki zaroorat nahi ki kaun sa command kis kaam
+ke liye hai — har button ka naam hi bata deta hai ki woh kis cheez ko
+customise karta hai, aur har jagah "🔙 Customise Menu" button hai taaki
+kahin se bhi wapas hub pe aaya ja sake.
+
+Yeh plugin naya business-logic nahi likhta — har button apne respective
+plugin (caption_style.py, update_post_style.py, setpic_style.py,
+update_channel.py, how_to_get_link ka data) ke asli functions/DB helpers
+reuse karta hai, bas unhe ek button ke through open karta hai aur "back to
+menu" navigation add karta hai. Isliye har original /command (jaise
+/caption_style, /update_post_button, etc.) pehle jaisa hi standalone bhi
+kaam karta rehta hai — kuch bhi remove/replace nahi hua.
+
+Flow:
+  /Customise           -> main hub (saari categories buttons mein)
+  category tap         -> us category ka status/list dikhta hai (2nd tap
+                           se aage wahi original flow chalta hai, jaise
+                           /caption_style karne pe chalta)
+  🔙 Customise Menu     -> wapas hub pe
+  ❌ Close              -> hub message delete
+"""
+
+import contextvars
+
+from pyrogram import Client, filters
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from .. import owner, sudo_users
+
+
+def _is_auth(user_id: int) -> bool:
+    return user_id in owner or user_id in sudo_users
+
+
+_MENU_TEXT = (
+    "🛠 **Customise Menu**\n"
+    "━━━━━━━━━━━━━━━━━━━━\n\n"
+    "Neeche se ek category choose karo — uske andar ki saari settings "
+    "wahin khul jaayengi.\n\n"
+    "> ℹ️ __Yeh sab settings poore bot ke liye hain (sabke liye same lagengi).__"
+)
+
+# (key, button title, category title, description, [(button label, section)])
+_CATEGORIES = [
+    ("caption", "✍️ Caption & Post",
+     "✍️ **Caption & Post Edit**",
+     "_Video caption aur Main Channel Post ka look_",
+     [
+         ("🎬 Video Caption (upload hote waqt)", "caption_style"),
+         ("🖌 Main Channel Post Caption", "update_post_style"),
+         ("🔗 Main Channel Post Link Line", "how_to_get_link"),
+         ("🔘 Main Channel Post Buttons", "update_post_button"),
+     ]),
+    ("thumb", "🖼 Thumbnail",
+     "🖼 **Thumbnail Edit**",
+     "_Video thumbnail, Main Channel post thumbnail ka design (14 poster styles + purane band styles, live preview) aur keyword-wise thumbnail_",
+     [
+         ("🎬 Video Thumbnail Design", "poster_video"),
+         ("📣 Main Channel Post Thumbnail Design", "poster_post"),
+         ("🖼 Keyword-wise Thumbnail", "custompic"),
+     ]),
+    ("monitor", "🤖 Auto Monitor",
+     "🤖 **Auto Monitor & Main Channel Post**",
+     "_Ek hi Anime List — monitor channel, naam, link, thumbnails, timing sab ek jagah. Aur Main Channel Post kahan jaayega_",
+     [
+         ("📚 Anime List (Monitor + Post)", "auto_monitor"),
+         ("📢 Main Channel Post Channels", "update_channels"),
+     ]),
+    ("deco", "🎟 Border & Stickers",
+     "🎟 **Border & Season Stickers**",
+     "_Episode ke baad ki border line aur season ke sticker — add / edit / delete_",
+     [
+         ("🖼 Border Line", "border_panel"),
+         ("🎟 Season Stickers", "season_panel"),
+     ]),
+    ("filename", "✂️ Filename",
+     "✂️ **Filename Settings**",
+     "_Filename ke text replace / hide_",
+     [
+         ("🔄 Filename Text Replace", "swap_rules"),
+         ("🚫 Filename Banned Words", "blacklist"),
+     ]),
+    ("cleanup", "⏰ Cleanup & Schedule",
+     "⏰ **Cleanup & Schedule**",
+     "_Purane messages hatana, next-episode message, end message, Hindi schedule, anime news_",
+     [
+         ("🗑 Auto-Delete Old Messages", "delete_message"),
+         ("📅 Next-Episode / End Message", "schedule"),
+         ("🏁 Upload Extras (end template/stickers)", "bot_upload_extras"),
+         ("📅 Hindi Anime Schedule", "hindi_schedule"),
+         ("📰 Anime News", "anime_news"),
+     ]),
+    ("other", "⚙️ Other Settings",
+     "⚙️ **Other Settings**",
+     "_Baaki chhoti settings (metadata, community/brand naam)_",
+     [
+         ("🏷 Metadata & URL Settings", "url_settings"),
+         ("👥 Community / Brand Naam", "community"),
+     ]),
+]
+
+_CAT_BY_KEY = {c[0]: c for c in _CATEGORIES}
+_CAT_OF_SECTION = {sec: c[0] for c in _CATEGORIES for _, sec in c[4]}
+
+# Abhi kaunsa section khula hai — taaki uska "🔙 <Category>" button ban sake
+_CUR_SECTION: contextvars.ContextVar = contextvars.ContextVar("cmz_cur_section", default=None)
+
+
+def _menu_keyboard() -> InlineKeyboardMarkup:
+    """Main hub — sirf category buttons (2 columns)."""
+    rows, row = [], []
+    for key, btn_title, *_ in _CATEGORIES:
+        row.append(InlineKeyboardButton(btn_title, callback_data=f"cmz:cat:{key}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("❌ Close", callback_data="cmz:close")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _category_text(key: str) -> str:
+    _, _, title, desc, items = _CAT_BY_KEY[key]
+    return (
+        f"{title}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"__{desc.strip('_')}__\n\n"
+        f"Jo setting change karni hai uska button tap karo 👇"
+    )
+
+
+def _category_keyboard(key: str) -> InlineKeyboardMarkup:
+    items = _CAT_BY_KEY[key][4]
+    rows = [
+        [InlineKeyboardButton(label, callback_data=f"cmz:open:{section}")]
+        for label, section in items
+    ]
+    rows.append([
+        InlineKeyboardButton("🔙 Customise Menu", callback_data="cmz:menu"),
+        InlineKeyboardButton("❌ Close", callback_data="cmz:close"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def _back_row() -> list:
+    """Section ke andar: pehle us category pe wapas, saath mein main menu."""
+    cat = _CAT_OF_SECTION.get(_CUR_SECTION.get())
+    row = []
+    if cat:
+        row.append(InlineKeyboardButton("🔙 Back", callback_data=f"cmz:cat:{cat}"))
+        row.append(InlineKeyboardButton("🏠 Menu", callback_data="cmz:menu"))
+    else:
+        row.append(InlineKeyboardButton("🔙 Customise Menu", callback_data="cmz:menu"))
+    return row
+
+
+def with_customise_back(markup) -> InlineKeyboardMarkup:
+    """
+    Kisi bhi existing InlineKeyboardMarkup ke neeche ek permanent
+    "🔙 Customise Menu" row jod deta hai. Dusre plugins (caption_style,
+    update_post_style, setpic_style, update_channel) apni list-keyboards
+    mein isko use karte hain taaki hub se aaya user kahin se bhi wapas
+    hub pe ja sake.
+    """
+    rows = list(markup.inline_keyboard) if markup else []
+    rows.append(_back_row())
+    return InlineKeyboardMarkup(rows)
+
+
+async def _safe_edit(client: Client, cb: CallbackQuery, text: str, kb: InlineKeyboardMarkup):
+    try:
+        await cb.message.edit(text, reply_markup=kb)
+    except Exception:
+        try:
+            await client.send_message(cb.message.chat.id, text, reply_markup=kb)
+        except Exception:
+            pass
+
+
+@Client.on_message(filters.command(["Customise", "customise", "Customize", "customize"]) & filters.private)
+async def cmd_customise(client: Client, message: Message):
+    if not _is_auth(message.from_user.id):
+        await message.reply("❌ Sirf owner/sudo hi auto-upload customise kar sakte hain.")
+        return
+    await message.reply(_MENU_TEXT, reply_markup=_menu_keyboard())
+
+
+@Client.on_callback_query(filters.regex(r"^cmz:"))
+async def customise_callback(client: Client, cb: CallbackQuery):
+    if not _is_auth(cb.from_user.id):
+        await cb.answer("Yeh sirf owner/sudo ke liye hai.", show_alert=True)
+        return
+
+    parts = cb.data.split(":")
+    action = parts[1]
+
+    if action in ("menu", "cat", "open", "close"):
+        from .deco_panel import clear_session as _deco_clear
+        from .post_buttons_panel import clear_session as _pb_clear
+        from .update_channels_panel import clear_session as _uc_clear
+        from .hindi_schedule import clear_session as _hs_clear
+        from .anime_news import clear_session as _an_clear
+        _deco_clear(cb.from_user.id)
+        _pb_clear(cb.from_user.id)
+        _uc_clear(cb.from_user.id)
+        _hs_clear(cb.from_user.id)
+        _an_clear(cb.from_user.id)
+
+    if action in ("menu", "cat", "open", "close"):
+        from .poster_panel import clear_session as _pz_clear
+        _pz_clear(cb.from_user.id)
+
+    if action == "hs":
+        from .hindi_schedule import handle as _hs_handle
+        await _hs_handle(client, cb, parts[2:])
+        return
+
+    if action == "an":
+        from .anime_news import handle as _an_handle
+        await _an_handle(client, cb, parts[2:])
+        return
+
+    if action == "uc":
+        from .update_channels_panel import handle as _uc_handle
+        await _uc_handle(client, cb, parts[2:])
+        return
+
+    if action == "pb":
+        from .post_buttons_panel import handle as _pb_handle
+        await _pb_handle(client, cb, parts[2:])
+        return
+
+    if action == "deco":
+        from .deco_panel import handle as _deco_handle
+        await _deco_handle(client, cb, parts[2:])
+        return
+
+    if action == "menu":
+        await cb.answer()
+        await _safe_edit(client, cb, _MENU_TEXT, _menu_keyboard())
+        return
+
+    if action == "cat":
+        key = parts[2] if len(parts) > 2 else ""
+        if key not in _CAT_BY_KEY:
+            await cb.answer()
+            return
+        await cb.answer()
+        if key == "thumb":
+            # Thumbnail menu khulte hi background mein preview engine garam kar lo (fonts/AniList/art)
+            try:
+                import asyncio as _aio
+                from .poster_panel import warm as _pz_warm
+                _aio.ensure_future(_pz_warm("video"))
+            except Exception:
+                pass
+        await _safe_edit(client, cb, _category_text(key), _category_keyboard(key))
+        return
+
+    if action == "close":
+        await cb.answer()
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
+        return
+
+    if action == "noop":
+        # Sirf section-divider hai, ismein kuch karna nahi hai.
+        await cb.answer()
+        return
+
+    if action == "open":
+        section = parts[2]
+        # Poster sections ka preview banne mein 2-3 sec lagte hain — button dabate hi turant
+        # toast + ⏳ screen dikhao (poster_panel.open_panel khud loading screen lagata hai).
+        if section in ("poster_video", "poster_post"):
+            await cb.answer("⏳ Preview ban raha hai...")
+        else:
+            await cb.answer()
+        await _open_section(client, cb, section)
+        return
+
+    if action == "rmbtn":
+        await cb.answer("Remove ho raha hai...")
+        from .update_channel import _save_button_defaults
+        await _save_button_defaults({"kaise_dekhein": None, "join_backup": None})
+        text = (
+            "🗑️ **Dono default buttons remove kar diye!**\n\n"
+            "Ab se Main Channel Post pe • ᴋᴀɪꜱᴇ ᴅᴇᴋʜᴇɪɴ • / • ᴊᴏɪɴ ʙᴀᴄᴋᴜᴘ • "
+            "buttons nahi lagenge.\n"
+            "Dobara set karna ho toh isi menu se ya `/update_post_button` "
+            "se kar sakte ho."
+        )
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup([_back_row()]))
+        return
+
+    # ── Anime list panel (reuses auto_monitor.py ka real panel) ──
+    if action == "analist":
+        await cb.answer()
+        from .auto_monitor import _show_list_anime_panel
+        await _show_list_anime_panel(client, cb.message, cb.from_user.id, page=0, is_new=False)
+        return
+
+    # ── URL auto-preset panel (reuses url_settings.py ka /urlpreset panel) ──
+    if action == "urlpresetpanel":
+        await cb.answer()
+        from .url_settings import _show_preset_panel
+        await _show_preset_panel(cb.message, cb.from_user.id, is_new=False)
+        return
+
+    # ── Metadata panel (reuses url_settings.py ka /setmeta panel) ──
+    if action == "setmetapanel":
+        await cb.answer()
+        from .url_settings import _show_setmeta_panel
+        await _show_setmeta_panel(cb.message, cb.from_user.id, is_new=False)
+        return
+
+    # ── Community naam reset to default ──
+    if action == "commreset":
+        from ..utils.database.access_db import db
+        await db.set_community(None)
+        await cb.answer("🔄 Community naam reset ho gaya!")
+        await _open_section(client, cb, "community")
+        return
+
+    await cb.answer()
+
+
+async def _open_section(client: Client, cb: CallbackQuery, section: str):
+    user_id = cb.from_user.id
+    _CUR_SECTION.set(section)
+
+    if section == "hindi_schedule":
+        from .hindi_schedule import render as _hs_render
+        await _hs_render(client, cb)
+        return
+
+    if section == "anime_news":
+        from .anime_news import render as _an_render
+        await _an_render(client, cb)
+        return
+
+    if section in ("poster_video", "poster_post"):
+        from .poster_panel import open_panel as _pz_open
+        await _pz_open(client, cb, "video" if section == "poster_video" else "post")
+        return
+
+    if section == "border_panel":
+        from .deco_panel import render_border
+        await render_border(client, cb)
+        return
+
+    if section == "season_panel":
+        from .deco_panel import render_season
+        await render_season(client, cb)
+        return
+
+    if section == "caption_style":
+        from . import caption_style as mod
+        await _safe_edit(client, cb, mod._status_text(), with_customise_back(mod._list_keyboard()))
+        return
+
+    if section == "update_post_style":
+        from . import update_post_style as mod
+        await _safe_edit(client, cb, mod._status_text(), with_customise_back(mod._list_keyboard()))
+        return
+
+    if section == "setpic_style":
+        from . import setpic_style as mod
+        await _safe_edit(client, cb, mod._status_text(), with_customise_back(mod._list_keyboard()))
+        return
+
+    if section == "how_to_get_link":
+        from . import how_to_get_link as mod
+        text = await mod._status_text()
+        kb_rows = list(mod._keyboard().inline_keyboard) + [_back_row()]
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup(kb_rows))
+        return
+
+    if section == "update_post_button":
+        from .post_buttons_panel import render_main
+        await render_main(client, cb)
+        return
+
+    # ── 📚 Unified Anime List (purani Auto-Monitor list + Main Channel Post list ab ek) ──
+    if section in ("auto_monitor", "update_post_list"):
+        from .anime_manager import show_list as _am_list
+        await cb.answer()
+        await _am_list(client, cb.message, 0, is_new=False)
+        return
+
+    if section == "update_channels":
+        from .update_channels_panel import render_main as _uc_main
+        await _uc_main(client, cb)
+        return
+
+    # ── 📡 Auto Channel Upload ──
+    if section == "channel_upload":
+        from ..utils.database.access_db import db
+        channels = await db.get_channels(user_id)
+        text = (
+            "📡 **Auto Channel Upload**\n\n"
+            "Kisi bhi anime naam ko ek specific channel se link kar do — "
+            "us anime ki files phir automatically usi channel pe jaayengi.\n\n"
+            f"🔗 **Linked Channels:** `{len(channels) if channels else 0}`\n\n"
+            "**Commands:**\n"
+            "• `/addchannel` — naya anime ↔ channel link add karo\n"
+            "• `/seechannel` — saare linked channels dekho\n"
+            "• `/delchannel` — kisi link ko remove karo"
+        )
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup([_back_row()]))
+        return
+
+    # ── 🔄 Filename Swap Rules (reuses url_upload.py ka /addswap panel) ──
+    if section == "swap_rules":
+        from .url_upload import _show_addswap_panel
+        await _show_addswap_panel(cb.message, user_id, is_new=False)
+        return
+
+    # ── 🚫 Filename Blacklist (reuses url_upload.py ka /blacklist panel) ──
+    if section == "blacklist":
+        from .url_upload import _show_blacklist_panel
+        await _show_blacklist_panel(cb.message, user_id, is_new=False)
+        return
+
+    # ── 🖼 Custom Thumbnails (Keyword) ──
+    if section == "custompic":
+        from ..utils.database.access_db import db
+        pics = await db.get_all_custompics(user_id)
+        text = (
+            "🖼 **Custom Thumbnails (Keyword)**\n\n"
+            "Kisi bhi keyword (jaise anime ka naam) ke liye ek fix "
+            "thumbnail save kar do. Jab bhi upload hone waali file ke "
+            "filename/caption mein wo keyword match karega, thumbnail "
+            "automatically apply ho jaayegi.\n\n"
+            f"🖼 **Saved Pics:** `{len(pics) if pics else 0}`\n\n"
+            "**Commands:**\n"
+            "• `/setpic <keyword>` — photo reply karke keyword pic save "
+            "karo (bina keyword ke → default thumbnail)\n"
+            "• `/listpic` — sabki list dekho\n"
+            "• `/previewpic <keyword>` — us keyword ki pic dekho\n"
+            "• `/deletepic <keyword>` (alias: `/delpic`) — delete karo"
+        )
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup([_back_row()]))
+        return
+
+    # ── 🏷 Metadata & URL Auto-Settings ──
+    if section == "url_settings":
+        text = (
+            "🏷 **Metadata & URL Auto-Settings**\n\n"
+            "Ye sab settings sirf `/url <link>` (manual URL upload/"
+            "download) ke auto-processing ko control karti hain:\n\n"
+            "• `/urlpreset` — auto-processing options (auto-rename, "
+            "auto-thumbnail, etc.) — niche button se interactive panel "
+            "khulega\n"
+            "• `/setmeta` — video metadata (title, author, etc.) jo har "
+            "upload mein auto-apply hogi — niche button se panel khulega\n"
+            "• `/urlsettings` — abhi sab kya set hai, poora summary "
+            "dekho\n"
+            "• `/clearmeta` — saari saved metadata clear karo"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎛 Open URL Preset Panel", callback_data="cmz:urlpresetpanel")],
+            [InlineKeyboardButton("🏷 Open Metadata Panel", callback_data="cmz:setmetapanel")],
+            _back_row(),
+        ])
+        await _safe_edit(client, cb, text, kb)
+        return
+
+    # ── 🗑 Auto Delete Old Messages ──
+    if section == "delete_message":
+        from .delete_msg import _get_delete_channels
+        channels = await _get_delete_channels()
+        text = (
+            "🗑 **Auto Delete Old Messages**\n\n"
+            "Jab set kiye hue channel pe koi nayi VIDEO FILE upload hoti "
+            "hai, uske niche wale purane 3 messages automatically delete "
+            "ho jaate hain (video khud delete nahi hoti — sirf usse pehle "
+            "ke 3 messages).\n\n"
+            f"📡 **Set Channels:** `{len(channels)}`\n\n"
+            "**Commands:**\n"
+            "• `/delete_message [channel_id]` — channel add karo (ya "
+            "bina id ke → list dikhao)\n"
+            "• `/delete_message_list` — saare set channels dekho\n"
+            "• `/delete_message_del [number]` — channel remove karo"
+        )
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup([_back_row()]))
+        return
+
+    # ── 📅 Schedule & End Message ──
+    if section == "schedule":
+        from .schedule_notify import _get_schedule_list
+        slist = await _get_schedule_list()
+        text = (
+            "📅 **Schedule & End Message**\n\n"
+            "Episode complete hone ke baad bot automatically ek schedule "
+            "message post karta hai (\"Next episode on ...\"), aur series "
+            "ke last episode pe end messages + saare update channels pe "
+            "broadcast bhejta hai.\n\n"
+            f"📋 **Saved Schedules:** `{len(slist)}`\n\n"
+            "**Commands:**\n"
+            "• `/schedule [days] [total_eps] [Anime Name]` — schedule set "
+            "karo\n"
+            "• `/schedule_list` — saare saved schedules dekho\n"
+            "• `/schedule_del [Anime Name]` — schedule remove karo\n"
+            "• `/end_message` — default end message set karo (`/done` se "
+            "save)\n"
+            "• `/end_message [Channel Name]` — sirf ek channel ke liye "
+            "custom end message\n"
+            "• `/end_message_preview` — abhi kya set hai dekho\n"
+            "• `/end_message_del [Name]` — end message delete karo"
+        )
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup([_back_row()]))
+        return
+
+    # ── 🏁 Upload Extras (bot_upload.py globals) ──
+    if section == "bot_upload_extras":
+        text = (
+            "🏁 **Upload Extras** _(`/bot_upload` pipeline ke liye)_\n\n"
+            "• `/set_end <template>` — end message template set karo. "
+            "Placeholders: `{anime_name}`, `{season}`, `{q480}`, `{q720}`, "
+            "`{q1080}`\n"
+            "• `/border` — sticker bhejo phir `/done` — batch summary ke "
+            "border pe use hoga\n"
+            "• `/season_sticker` — har season ke liye sticker set karo "
+            "(order mein bhejo, phir `/done`)\n\n"
+            "_Ye teeno `/bot_upload` ke full pipeline (IMDB info → "
+            "episode upload → batch links → border → summary → end "
+            "message → next season sticker) mein automatically use "
+            "hote hain._"
+        )
+        await _safe_edit(client, cb, text, InlineKeyboardMarkup([_back_row()]))
+        return
+
+    # ── 👥 Community Tag ──
+    if section == "community":
+        from ..utils.community import DEFAULT_COMMUNITY, get_community_names
+        current = " ".join(f"@{n}" for n in await get_community_names())
+        text = (
+            "👥 **Community / Brand Naam** _(bot-wide)_\n\n"
+            f"Current: `{current}`\n\n"
+            "Caption / post ki Powered By / Main Channel line mein ye username(s) "
+            "aate hain — 1 set hai to 1, 2 set hain to dono.\n"
+            "Thumbnail band aur metadata title mein pehla naam use hota hai.\n\n"
+            "**Command:**\n"
+            "• `/community @naam` — 1 username\n"
+            "• `/community @naam1 @naam2` — 2 usernames\n"
+            f"• `/communityclear` — default `{DEFAULT_COMMUNITY}` pe reset "
+            "(niche button se bhi ho jayega)"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Reset to Default", callback_data="cmz:commreset")],
+            _back_row(),
+        ])
+        await _safe_edit(client, cb, text, kb)
+        return
+
+    await cb.answer("Yeh section abhi available nahi hai.", show_alert=True)

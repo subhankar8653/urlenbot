@@ -1,0 +1,66 @@
+# Required
+pyrofork
+# TgCrypto (original, by Dan) unmaintained hai — last release 1.2.5 (Nov 2022),
+# aur Python 3.12+ pe build hi nahi hoti. Pyrofork ne apna khud ka maintained
+# fork banaya hai jo isi 'import tgcrypto' module name se drop-in kaam karta
+# hai (koi code change nahi chahiye) — pyrofork ke official docs bhi ab isi
+# ko recommend karte hain, plain TgCrypto ko nahi.
+TgCrypto-pyrofork
+# Faster event loop (Linux/macOS) — pyrofork ke apne "speedup" extras mein
+# recommended, upload/download jaisi network-heavy async cheezon ko tez
+# karta hai. __init__.py mein try/except ke saath install hota hai, isliye
+# agar kisi wajah se yeh install na ho paaye to bhi bot crash nahi hoga.
+uvloop
+python-dotenv
+hachoir
+beautifulsoup4==4.9.1
+Pillow>=10.1.0
+numpy   # poster_engine (Anime-Poster-Bot styles)
+
+# DDL
+pySmartDL
+requests
+
+# Database
+dnspython
+motor
+
+# Others
+psutil
+js2py
+cloudscraper
+lk21
+lxml
+httpx
+speedtest-cli
+
+# Fast Download
+aiohttp
+aiofiles
+
+# Google Drive
+google-api-core
+google-auth
+oauth2client<4.0.0
+google~=3.0.0
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib
+httplib2==0.18.0
+
+# Selenium (Swift downloader ke liye)
+selenium
+
+# Captcha solver (Haz downloader)
+peakfo
+captchaai
+
+# Aniwatch / Animetsu downloader (/aniwatch)
+curl_cffi
+pycryptodome
+
+# Anime News (RSS feeds)
+feedparser
+
+# /ytdl (YouTube + 1000 sites)
+yt-dlp
