@@ -772,9 +772,13 @@ def _analyze_core(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: i
 # Fan dub mein beech mein channel ka promo (ya extra scene) judaa ho to ek constant offset kaam nahi karta: promo ke baad
 # lip-sync khisak jaata hai aur promo ki awaaz bachi rehti hai. Yahan poori timeline scan karke offset ke "jumps" dhundhte
 # hain aur fan audio ko tukdon mein kaat ke (promo hata ke) original timeline pe jodte hain.
-SEG_W = 30.0          # scan window (sec)
-SEG_HOP = 10.0        # scan step (sec)
+SEG_W = 12.0          # scan window (sec)
+SEG_HOP = 4.0         # scan step (sec)
 SEG_TOL = 0.30        # itne se zyada lag badle to naya tukda
+SEG_TOPK = 8          # har window ke kitne match yaad rakhne
+SEG_MIN_SCORE = 0.35
+SEG_UP = 1.0          # offset badhne (promo juda) ki penalty
+SEG_DOWN = 3.0        # offset ghatne (cut) ki penalty
 
 
 def _med(xs):
@@ -802,64 +806,112 @@ def _seg_features(orig, fan, oai, fai, od, fd):
     return None, 0, ""
 
 
-def _scan_windows(feats, rate, lag_max):
+def _scan_windows(feats, rate):
+    """Original ke har chhote window ko POORI fan file mein dhundho (koi ±lag limit nahi — 3-4 min ke kai promo jud kar
+    offset bahut bada ho jaata hai). Har window ke top matches lautao: [(T0, [(lag, score), ...])]."""
     np = _np()
-    out = []
-    W = int(SEG_W * rate)
-    hop = int(SEG_HOP * rate)
+    W, hop = int(SEG_W * rate), int(SEG_HOP * rate)
     nO = min(len(f[0]) for f in feats)
     nF = min(len(f[1]) for f in feats)
+    if nO < W or nF < W:
+        return []
+    size = 1 << int(math.ceil(math.log2(nF + W)))
+    fans = []                                       # fan ka FFT + window-variance ek hi baar
+    for _o, f in feats:
+        f = f[:nF].astype(np.float64)
+        cs = np.concatenate(([0.0], np.cumsum(f)))
+        cs2 = np.concatenate(([0.0], np.cumsum(f ** 2)))
+        su = cs[W:] - cs[:-W]
+        var = cs2[W:] - cs2[:-W] - su ** 2 / W
+        flat = var < 1e-3 * max(float(np.median(var)), 1e-9)      # bilkul static hissa — match mat maano
+        fans.append((np.fft.rfft(f, size), np.sqrt(np.maximum(var, 1e-9)), flat))
+    out = []
     for s0 in range(0, nO - W + 1, hop):
         _check_cancel()
-        T0 = s0 / rate
-        lo = max(0, int((T0 - lag_max) * rate))
-        hi = min(nF, int((T0 + SEG_W + lag_max) * rate))
-        if hi - lo < W:
+        acc, used = np.zeros(nF - W + 1), 0
+        for (o, _f), (F_, sd, flat) in zip(feats, fans):
+            t = o[s0:s0 + W].astype(np.float64)
+            if t.std() < 1e-3:
+                continue
+            t = t - t.mean()
+            corr = np.fft.irfft(F_ * np.fft.rfft(t[::-1], size), size)[W - 1:nF]
+            v = corr / (sd * math.sqrt(float((t * t).sum())) + 1e-9)
+            v[flat] = 0.0
+            acc += v
+            used += 1
+        if not used:
             continue
-        curves, ok = [], True
-        for o, f in feats:
-            t = o[s0:s0 + W]
-            if float(t.std()) < 1e-3:
-                ok = False
+        acc /= used
+        T0, peaks = s0 / rate, []
+        for _ in range(SEG_TOPK):
+            k = int(np.argmax(acc))
+            p = float(acc[k])
+            if p < SEG_MIN_SCORE:
                 break
-            curves.append(_ncc(t, f[lo:hi]))
-        if not ok:
-            continue
-        ncc = np.mean(curves, axis=0)
-        idx, p1, p2 = _best_peak(ncc, rate)
-        out.append((T0, (lo + idx) / rate - T0, p1, p1 - p2))
+            x = float(k)
+            if 0 < k < len(acc) - 1:
+                l, m, r = float(acc[k - 1]), p, float(acc[k + 1])
+                den = l - 2 * m + r
+                if abs(den) > 1e-12:
+                    x += max(-0.5, min(0.5, 0.5 * (l - r) / den))
+            peaks.append((x / rate - T0, p))
+            acc[max(0, k - int(rate)):k + int(rate) + 1] = -1.0
+        out.append((T0, peaks))
     return out
 
 
 def _make_runs(wins):
-    good = [w for w in wins if w[2] >= 0.35 and w[3] >= 0.06]
-    runs = []
-    for w in good:
-        if runs and abs(w[1] - _med([x[1] for x in runs[-1][-4:]])) < SEG_TOL:
-            runs[-1].append(w)
+    """Poori timeline ke liye sabse achha offset-raasta (dynamic programming). Fan dub mein promo JUDTE hain, isliye
+    offset ka badhna sasta aur ghatna mehnga — dohraye gaye scenes (OP / flashback) ke jhoothe match kat jaate hain.
+    Return runs = [[(T0, lag, score), ...], ...]."""
+    np = _np()
+    cands = sorted((lag, i) for i, (_t, pk) in enumerate(wins) for lag, _p in pk)
+    if not cands:
+        return []
+    groups = [[cands[0]]]
+    for c in cands[1:]:
+        if c[0] - groups[-1][-1][0] < 0.1 and c[0] - groups[-1][0][0] < SEG_TOL:
+            groups[-1].append(c)
         else:
-            runs.append([w])
-    while True:
-        changed = False
-        if len(runs) > 1:
-            for i, r in enumerate(runs):
-                if len(r) < 2:                       # akela bhatka hua window — galat match
-                    runs.pop(i)
-                    changed = True
-                    break
-        merged = []
-        for r in runs:
-            if merged and abs(_med([x[1] for x in merged[-1]]) - _med([x[1] for x in r])) < SEG_TOL:
-                merged[-1] = merged[-1] + r
-                changed = changed or len(merged) < len(runs)
-            else:
-                merged.append(r)
-        if len(merged) != len(runs):
-            changed = True
-        runs = merged
-        if not changed:
-            break
-    return runs
+            groups.append([c])
+    lags = np.array([_med([x[0] for x in g]) for g in groups if len({x[1] for x in g}) >= 3])
+    if not len(lags):
+        return []
+    n, K = len(wins), len(lags)
+    em = np.full((n, K), -0.02)
+    hit = [[None] * K for _ in range(n)]
+    for i, (_t, pk) in enumerate(wins):
+        for lag, p in pk:
+            for j in np.where(np.abs(lags - lag) < SEG_TOL)[0]:
+                if hit[i][j] is None or p > hit[i][j][1]:
+                    hit[i][j] = (lag, p)
+                    em[i, j] = p - SEG_MIN_SCORE
+    d = lags[None, :] - lags[:, None]                  # [pichla, naya]
+    trans = np.where(d > 0, -SEG_UP, -SEG_DOWN)
+    trans[np.abs(d) < SEG_TOL] = -0.3                  # lagbhag same lag ke do groups ke beech phudakna bekaar
+    np.fill_diagonal(trans, 0.0)
+    score = em[0].copy()
+    back = np.zeros((n, K), dtype=np.int32)
+    for i in range(1, n):
+        _check_cancel()
+        tot = score[:, None] + trans
+        back[i] = np.argmax(tot, axis=0)
+        score = tot[back[i], np.arange(K)] + em[i]
+    path = [int(np.argmax(score))]
+    for i in range(n - 1, 0, -1):
+        path.append(int(back[i][path[-1]]))
+    path.reverse()
+    runs, last = [], None
+    for i, j in enumerate(path):
+        if hit[i][j] is None:
+            continue
+        item = (wins[i][0], hit[i][j][0], hit[i][j][1])
+        if runs and (j == last or abs(lags[j] - lags[last]) < SEG_TOL):
+            runs[-1].append(item)
+        else:
+            runs.append([item])
+        last = j
+    return [r for r in runs if len(r) >= 2]
 
 
 def _boundary(zfeats, rate, lo_t, hi_t, L1, L2):
@@ -920,7 +972,7 @@ def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
     if not feats:
         log("segments: signal nahi bana")
         return None
-    wins = _scan_windows(feats, rate, lag_max)
+    wins = _scan_windows(feats, rate)
     runs = _make_runs(wins)
     log(f"segments[{kind}]: windows={len(wins)} valid_runs={len(runs)} :: "
         + "; ".join(f"[{r[0][0]:.0f}-{r[-1][0] + SEG_W:.0f}s lag={_med([x[1] for x in r]):+.2f} n={len(r)}]" for r in runs))
@@ -930,9 +982,8 @@ def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
     lags = [_med([x[1] for x in r]) for r in runs]
     cuts = [0.0]
     for k in range(len(runs) - 1):
-        end_k = runs[k][-1][0] + SEG_W
-        start_n = runs[k + 1][0][0]
-        lo_t, hi_t = (min(end_k, start_n), max(end_k, start_n))
+        lo_t = max(cuts[-1], runs[k][-1][0])
+        hi_t = max(lo_t, min(od, runs[k + 1][0][0] + SEG_W))
         cuts.append(_boundary(zf, rate, lo_t, hi_t, lags[k], lags[k + 1]))
     cuts.append(od)
     segs, info = [], []
@@ -940,7 +991,7 @@ def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
         t0, t1 = cuts[k], cuts[k + 1]
         c = _refine_lag(feats, rate, t0 + 1.0, t1 - 1.0, lags[k]) if t1 - t0 > 10 else lags[k]
         segs.append([t0, t1, c])
-        info.append((0.5 * (t0 + t1), c, float(np.mean([x[2] for x in runs[k]])), float(np.mean([x[3] for x in runs[k]]))))
+        info.append((0.5 * (t0 + t1), c, float(np.mean([x[2] for x in runs[k]])), 0.1))
     # bahut chhote ya same-lag tukde jodo
     out = []
     for sg in segs:
