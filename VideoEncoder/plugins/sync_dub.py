@@ -10,7 +10,7 @@ Use:
         ➕ Original + Fan Dub → original audios + fan-dub (fan-dub DEFAULT track)
   3b) Pehli baar SIRF sabse kam quality (jaise 480p) ki original maangta hai. Sync + upload ke baad poochta hai
       "baki quality (720p / 1080p...) ke liye bhi karna hai?" — Haan to agli original bhejo, pehle wala sync result
-      reuse hota hai (chhota verify, dobara poora analysis nahi) — Nahi to session band.
+      seedha lagta hai (koi verify / analysis nahi) — Nahi to session band.
   4) Bot offset + speed-farak (25fps PAL jaisa) khud nikalta hai, audio ko shift/tempo karke original
      video+subtitles pe laga ke .mkv bana ke upload kar deta hai.
 
@@ -128,7 +128,9 @@ def _parse_args(text: str) -> dict:
     out = {"lang": "hin", "lang_name": "Hindi", "shift": 0.0, "abr": AS.DEFAULT_ABR}      # default Hindi (channel Hindi dub ka hai); /sync english se badlo
     for tok in (text or "").split()[1:]:
         t = tok.lower().strip()
-        if t in _LANGS:
+        if AS.parse_cut(t):                                    # /sync cut=10:05-12:20 (fan file ka time)
+            out.setdefault("cuts", []).append(AS.parse_cut(t))
+        elif t in _LANGS:
             out["lang"], out["lang_name"] = _LANGS[t]
         elif re.fullmatch(r"[+-]\d+(?:\.\d+)?", t):
             out["shift"] = float(t)
@@ -240,7 +242,7 @@ def _sha1_file(path: str) -> str:
     return h.hexdigest()
 
 
-async def _download(bot: Client, replied: Message, status: Message, what: str = "File"):
+async def _download(bot: Client, replied: Message, status: Message, what: str = "File", deep: bool = True):
     """Download + integrity check. Turbo/parallel download kabhi adhoori (zero-filled) file chhod de to sync ka
     'Signal nahi bana' aata tha — ab file ke 5 jagah decode check hota hai, kharab ho to single-connection se dobara."""
     from .rename import _download_replied_file
@@ -254,6 +256,8 @@ async def _download(bot: Client, replied: Message, status: Message, what: str = 
         try:
             if want and os.path.getsize(p) != want:
                 return True, f"size {os.path.getsize(p)} != {want}"
+            if not deep:                      # baki qualities: sirf size check (fast)
+                return False, "size ok"
             holes, zmb, first = await asyncio.to_thread(AS.zero_holes, p)
             if holes:
                 return True, f"{holes} jagah khaali (zero) hissa mila, ~{zmb:.1f}MB, {first:.0f}MB ke paas"
@@ -371,6 +375,7 @@ async def sync_cmd(bot: Client, message: Message):
                 "4️⃣ Ho jaane par bot poochega: baki quality (720p/1080p) bhi karni hai? — Haan to bas unki original bhejte jao\n\n"
                 "Optional: <code>/sync hindi</code> (language tag), <code>/sync +0.3</code> (extra shift), "
                 "<code>/sync 64k</code> (fan audio bitrate — default 96k, chhota = file halki)\n"
+                "Promo / song haath se kaatna ho (fan file ka time): <code>/sync cut=10:05-12:20</code>\n"
                 "Cancel: <code>/sync cancel</code>", parse_mode=ParseMode.HTML)
         return
 
@@ -624,8 +629,9 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         def _prog(t):
             prog["text"] = f"<b>{t}</b>"
 
-        reused = False
         res = await _bg(AS.analyze, orig, fan, 0, f_idx, AS.DEFAULT_LAG_MAX, _prog)
+        if args.get("cuts"):
+            res = AS.apply_cuts(res, args["cuts"], oi["duration"])
         new_state = (res, f_idx, oi["duration"])          # sess mein tabhi likhenge jab poora kaam theek ho jaye
 
         title = f"Fan Dub ({args['lang_name']})" if args["lang_name"] else "Fan Dub"
@@ -633,14 +639,18 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         out_path = os.path.join(sess["workdir"], f"{stem} [{title}].mkv")
         fa = fi["audio"][f_idx]
         ch = 6 if fa["channels"] >= 6 else 2
-        cmd, shift = AS.mux_cmd(orig, fan, out_path, res, mode, args["shift"], oi, f_idx, args["lang"], title,
+        cmd, shift = await _bg(AS.mux_cmd, orig, fan, out_path, res, mode, args["shift"], oi, f_idx, args["lang"], title,
                                 "256k" if ch == 6 else args.get("abr", AS.DEFAULT_ABR), ch, fa.get("sample_rate", 48000))
         prog["text"] = f"<b>🎛 Step 3/3 — audio sync karke mux ho raha hai (offset {res.c:+.2f}s)...</b>"
 
         def _mux_prog(pct):
             prog["text"] = f"<b>🎛 Step 3/3 — mux {pct}%</b>"
 
-        await _bg(AS.run_mux, cmd, 3600, oi["duration"], _mux_prog)
+        try:
+            await _bg(AS.run_mux, cmd, 3600, oi["duration"], _mux_prog)
+        finally:
+            if os.path.isfile(out_path + ".pcm"):
+                os.remove(out_path + ".pcm")
 
         if not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024 * 100:
             raise AS.SyncError("Output file nahi bani")
@@ -671,13 +681,21 @@ async def _do_sync(bot: Client, uid: int, sess: dict, mode: str, status, orig_me
         win_txt = "\n".join(f"  • {w.center / 60:.1f} min: {w.lag:+.3f}s ({w.method}, match {w.score:.2f})" for w in res.windows)
         label = sess.get("last_label") or ""
         rep = (
-            f"✅ <b>Sync ho gaya</b>" + (f" — <b>{label}</b>" if label else "")
-            + ("\n♻️ Pehle wale sync ka result reuse hua (verify OK)" if reused else "") + "\n"
+            f"✅ <b>Sync ho gaya</b>" + (f" — <b>{label}</b>" if label else "") + "\n"
             f"⏱ Offset: <b>{res.c:+.3f}s</b>"
             + (f" • Speed: <b>{res.a:.5f}x</b>" if res.drift else "")
             + (f" • Extra: <b>{args['shift']:+.2f}s</b>" if args["shift"] else "")
             + f"\n🎯 Confidence: <b>{res.confidence:.2f}</b> ({res.method})\n{win_txt}"
         )
+        for s0, s1, c in res.segments[:30]:
+            if c is None:
+                rep += (f"\n🇯🇵 video {int(s0 // 60)}:{s0 % 60:04.1f}–{int(s1 // 60)}:{s1 % 60:04.1f} ← original audio")
+                continue
+            rep += (f"\n🧩 video {int(s0 // 60)}:{int(s0 % 60):02d}–{int(s1 // 60)}:{int(s1 % 60):02d} ← fan "
+                    f"{int(max(0, s0 + c) // 60)}:{int(max(0, s0 + c) % 60):02d} se")
+        if len(res.segments) > 30:
+            rep += f"\n… aur {len(res.segments) - 30} tukde"
+        rep += f"\n🔧 Sync engine {AS.ENGINE}"
         if res.warnings:
             rep += "\n⚠️ " + "\n⚠️ ".join(res.warnings)
         rep += ("\n\n<i>Thoda aage-peeche lage to dobara /sync +0.2 ya /sync -0.2 try karo "
@@ -737,14 +755,13 @@ async def _finish_upload(uid: int, orig: str, out_path: str, args: dict, status,
                        custom_caption=cap, caption_ext=".mp4")
 
 
-async def _post_check(out_path: str, oi: dict, mode: str, lg, prog: dict, fast: bool = False):
+async def _post_check(out_path: str, oi: dict, mode: str, lg, prog: dict):
     """Bani hui file jaanchi jaati hai. Return (notes, fatal_reason_or_None).
     Chhoti dikkat (Cues end mein, interleave, timestamps) — auto-fix. Data hi kharab — fatal, upload nahi."""
     aidx = len(oi["audio"]) if mode == "both" else 0
     prog["text"] = "<b>🔍 Output file check ho rahi hai (stream-safe / corrupt?)...</b>"
-    # fast path: audio pehle hi jaanchi hui (copy hai) — audio full-decode skip, video ke 4 jagah probe; sab parallel
     problems, fixable, bad = await _bg(AS.validate_output, out_path, oi["duration"], aidx,
-                                       not fast, 4 if fast else 6)
+                                       True, 6)
     notes: list = []
     if not problems:
         lg.add("output check: OK")
@@ -795,9 +812,10 @@ async def _do_fast(bot: Client, uid: int, sess: dict, status, orig_message: Mess
         await _bg(AS.run_mux, cmd, 3600, oi["duration"], _mux_prog)
         if not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024 * 100:
             raise AS.SyncError("Output file nahi bani")
-        notes, fatal = await _post_check(out_path, oi, mode, lg, prog, fast=True)
-        if fatal:
-            raise AS.SyncError(fatal)
+        notes = []
+        ref = sess.get("ref_dur") or 0.0      # probe pehle hi ho chuka — ye tulna muft hai, rokti nahi
+        if ref and abs(oi["duration"] - ref) > 2:
+            notes.append(f"⚠️ Is file ki lambai pehli quality se {oi['duration'] - ref:+.1f}s alag hai — sync check kar lena")
         stop.set()
         await watcher
         out_mb = os.path.getsize(out_path) / 1048576           # upload ke BAAD file ka naam badal jaata hai — size pehle lo
@@ -806,7 +824,7 @@ async def _do_fast(bot: Client, uid: int, sess: dict, status, orig_message: Mess
         # upload ho chuka — ab report mein kuch bhi gadbad ho to quality ko fail mat batao
         try:
             label = sess.get("last_label") or ""
-            rep = f"✅ <b>{label}</b> ho gayi — ⚡ synced audio reuse (verify OK) • {out_mb:.0f} MB"
+            rep = f"✅ <b>{label}</b> ho gayi — ⚡ synced audio direct laga diya • {out_mb:.0f} MB"
             if notes:
                 rep += "\n" + "\n".join(notes)
             try:
@@ -822,7 +840,7 @@ async def _do_fast(bot: Client, uid: int, sess: dict, status, orig_message: Mess
         stop.set()
         lg.add(f"SyncError: {e}")
         await _say(status, f"❌ <b>Fail:</b> {e}")
-        if str(e) != "Cancelled" and "CORRUPT" not in str(e).upper():
+        if str(e) != "Cancelled":
             await _send_log(bot, uid, lg, sess, str(e))
         return False
     except Exception as e:
@@ -898,8 +916,10 @@ def _q_key(x: dict) -> int:
 async def _process_item(bot: Client, uid: int, sess: dict, item: dict, pm, n: int, total: int):
     """Ek quality: download (+ integrity) → verify → fast mux (ya zarurat par poora sync) → upload. Return (ok, why)."""
     media, label = item["msg"], item["label"]
+    # synced audio pehle se bana hai => koi verify / decode-check nahi: download → audio lagao → upload
+    fast = bool(sess.get("synced") and os.path.isfile(sess["synced"]))
     try:
-        path = await _download(bot, media, pm, "original file")
+        path = await _download(bot, media, pm, "original file", deep=not fast)
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -920,17 +940,9 @@ async def _process_item(bot: Client, uid: int, sess: dict, item: dict, pm, n: in
     label = _quality_label(path, oi)
     item["label"] = label                      # summary mein "original" nahi, asli quality (1080p) dikhe
     sess["orig"], sess["orig_info"], sess["last_label"], sess["ts"] = path, oi, label, time.time()
-    reuse = False
-    why = ""
-    if sess.get("synced") and os.path.isfile(sess["synced"]) and sess.get("res") is not None:
-        await _say(pm, f"♻️ <b>{label}</b> — pehle wale sync ka result check ho raha hai...")
-        reuse, why = await _bg(AS.verify_reuse, path, sess["fan"], sess["res"], 0, sess.get("f_idx", 0),
-                               sess.get("ref_dur", 0.0), AS.DEFAULT_LAG_MAX)
-    if reuse:
+    if fast:
         ok = await _do_fast(bot, uid, sess, pm, media)
-    else:
-        if why:
-            await _say(pm, f"⚠️ <b>{label}</b>: pehla sync is file pe fit nahi ({why}) — naya analysis kar raha hoon...")
+    else:                                       # synced audio save nahi ho paya tha — poora sync
         ok = await _do_sync(bot, uid, sess, sess["mode"], pm, media)
     return ok, ("" if ok else "dikkat aayi (upar message / log dekho)")
 
