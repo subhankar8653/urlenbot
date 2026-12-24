@@ -6,11 +6,23 @@ Original video ke har frame ko fan-dub video mein dhundha jaata hai:
   • nahi mila     -> original file ke PEHLE audio track (Japanese) se utna hi hissa
   • fan mein extra (promo / extra scene) -> original mein hai hi nahi, to apne aap chhoot jaata hai
 Audio numpy se seedha disk par joda jaata hai (RAM kam lagti hai, hisse kisi bhi order mein ho sakte hain).
+
+r35: analysis ALAG process mein chalta hai (kam priority, 1 CPU thread, RAM / time par nazar). RAM kam padi to
+sirf wahi process band hota hai — bot nahi.
 """
 
+import sys
+
+if __name__ == "__main__":
+    sys.path.pop(0)          # utils/ ki files (jaise queue.py) standard library ko na dhakein
+
+import json
 import os
 import shutil
+import signal
 import subprocess
+import tempfile
+import time
 
 FPS = 24
 W, H = 32, 18
@@ -26,6 +38,8 @@ MIN_SIM, MAX_SIM = 0.45, 0.72
 MIN_MATCH_SEC = 1.0     # isse chhota "match" bharosemand nahi
 MIN_GAP_SEC = 0.5       # isse chhota "gayab" hissa = sirf noise
 MIN_COVERAGE = 0.45     # isse kam original mila to ye engine haar maan leta hai (purana tareeka chalega)
+TIME_LIMIT = int(os.getenv("SYNC_TIMELINE_LIMIT", "600"))       # sec
+MIN_FREE_MB = int(os.getenv("SYNC_MIN_FREE_MB", "90"))         # server ki free RAM isse neeche => analysis roko
 
 
 def _np():
@@ -33,12 +47,12 @@ def _np():
     return np
 
 
-def _features(AS, path):
+def _features(AS, path, work, tag):
     """Har frame ka normalized descriptor (n, DIM) + informative mask. Logo / hardsub wale kinare kaat ke."""
     np = _np()
     ff = shutil.which("ffmpeg") or "ffmpeg"
     vf = f"fps={FPS}:start_time=0,crop=iw*0.88:ih*0.74:iw*0.06:ih*0.08,scale={W}:{H}:flags=area,format=gray"
-    raw_path = str(path) + ".gray"
+    raw_path = os.path.join(work, tag + ".gray")
     try:
         rc, _o, _e = AS._popen_wait(
             [ff, "-nostdin", "-v", "error", *AS._TOL_GLOBAL, *AS._TOL_IN, "-i", str(path), "-map", "0:v:0",
@@ -52,7 +66,8 @@ def _features(AS, path):
             AS.log(f"timeline: frames kam ({n}) rc={rc} {os.path.basename(str(path))}")
             return None, None
         raw = np.memmap(raw_path, dtype=np.uint8, mode="r", shape=(n, DIM))
-        feat = np.empty((n, DIM), dtype=np.float32)
+        # disk par rakho: RAM kam pade to kernel in pages ko chhod sakta hai
+        feat = np.memmap(os.path.join(work, tag + ".feat"), dtype=np.float32, mode="w+", shape=(n, DIM))
         good = np.zeros(n, dtype=bool)
         for i in range(0, n, 4096):
             x = raw[i:i + 4096].astype(np.float32)
@@ -64,6 +79,7 @@ def _features(AS, path):
             feat[i:i + 4096] = x
             good[i:i + 4096] = ok
         del raw
+        feat.flush()
         return feat, good
     finally:
         try:
@@ -72,7 +88,7 @@ def _features(AS, path):
             pass
 
 
-def _candidate_lags(AS, o, og, f):
+def _candidate_lags(AS, o, og, f, progress=None):
     """Poori fan file mein 4s ke sequences dhundho -> possible offsets (frames mein)."""
     np = _np()
     idx = np.arange(0, len(o), COARSE_STEP)
@@ -81,8 +97,11 @@ def _candidate_lags(AS, o, og, f):
         return []
     rows_cache = {}                     # sirf chalu window ki similarity rows RAM mein (server 1GB ka)
     votes = []
-    for s in range(0, len(idx) - SEQ + 1, SEQ // 2):
+    starts = range(0, len(idx) - SEQ + 1, SEQ // 2)
+    for n_done, s in enumerate(starts):
         AS._check_cancel()
+        if progress and n_done % 40 == 0:
+            progress(f"🔎 Timeline — scene dhundh raha hoon {n_done * 100 // len(starts)}%")
         rows = [k for k in range(SEQ) if og[idx[s + k]]]
         if len(rows) < SEQ // 2:
             continue
@@ -200,59 +219,200 @@ def _segments(states, lags, sim):
     return _merge(segs)
 
 
-def analyze(AS, orig, fan, speeds, progress=None):
+def _speed_score(AS, o, og, f):
+    """12 jagah ke 4s tukde fan file mein dhundh ke average match — sasta, sirf speed chunne ke liye."""
+    np = _np()
+    span = SEQ * COARSE_STEP
+    scores, pts = [], []
+    for s in np.linspace(FPS * 5, max(FPS * 5, len(o) - span - FPS * 5), 12).astype(int):
+        AS._check_cancel()
+        ix = s + np.arange(SEQ) * COARSE_STEP
+        ix = ix[(ix < len(o))]
+        ix = ix[og[ix]]
+        if len(ix) < SEQ // 2:
+            continue
+        sim = o[ix] @ f.T
+        nf = len(f) - span
+        if nf <= 0:
+            return 0.0
+        acc = sum(sim[k, i - s: i - s + nf] for k, i in enumerate(ix)) / len(ix)
+        lag = int(np.argmax(acc)) - int(s)
+        best, blag = 0.0, lag
+        for d in range(-COARSE_STEP, COARSE_STEP + 1):      # exact frame pe poore 4s jaancho
+            tt = np.arange(s, min(len(o), s + span))
+            tt = tt[(tt + lag + d >= 0) & (tt + lag + d < len(f))]
+            if len(tt) >= FPS:
+                v = float((o[tt] * f[tt + lag + d]).sum(axis=1).mean())
+                if v > best:
+                    best, blag = v, lag + d
+        scores.append(best)
+        if best >= SEQ_MIN:
+            pts.append((int(s), blag))
+    scores.sort(reverse=True)
+    score = float(np.mean(scores[:8])) if scores else 0.0    # cut wale hisse score na girayein
+    # sahi speed pe ek hi tukde ke andar offset nahi khisakta
+    slopes = [abs(l2 - l1) / (s2 - s1) for (s1, l1), (s2, l2) in zip(pts, pts[1:]) if s2 > s1 and abs(l2 - l1) < 3 * FPS]
+    return score, (float(np.median(slopes)) if slopes else 1.0)
+
+
+def analyze(AS, orig, fan, speeds, work, progress=None):
     """Return (segments[(t0, t1, lag_sec|None)], a, confidence) ya None.  Fan ka time = original time + lag
     (speed `a` wali file mein ye atempo=a ke BAAD ka time hai)."""
     np = _np()
     if progress:
-        progress("🔎 Timeline — dono video ke saare frames padh raha hoon...")
-    o, og = _features(AS, orig)
+        progress("🔎 Timeline — original video ke frames padh raha hoon...")
+    o, og = _features(AS, orig, work, "o")
     if o is None:
         return None
-    f_raw, fg_raw = _features(AS, fan)
+    if progress:
+        progress("🔎 Timeline — fan dub video ke frames padh raha hoon...")
+    f_raw, fg_raw = _features(AS, fan, work, "f")
     if f_raw is None:
         return None
-    best = None
-    for a in speeds:
-        AS._check_cancel()
+
+    def _at(a):
         if abs(a - 1.0) < 1e-6:
-            f, fg = f_raw, fg_raw
-        else:
-            ix = np.minimum((np.arange(int(len(f_raw) / a)) * a).round().astype(int), len(f_raw) - 1)
-            f, fg = f_raw[ix], fg_raw[ix]
+            return f_raw, fg_raw
+        ix = np.minimum((np.arange(int(len(f_raw) / a)) * a).round().astype(int), len(f_raw) - 1)
+        fm = np.memmap(os.path.join(work, "fa.feat"), dtype=np.float32, mode="w+", shape=(len(ix), DIM))
+        for i in range(0, len(ix), 4096):
+            fm[i:i + 4096] = f_raw[ix[i:i + 4096]]
+        return fm, fg_raw[ix]
+
+    # speed PEHLE chuno (sasta test) — poora analysis sirf ek baar chalta hai
+    a = speeds[0]
+    if len(speeds) > 1:
         if progress:
-            progress("🔎 Timeline — original ke har scene ko fan dub mein dhundh raha hoon...")
-        lags = _candidate_lags(AS, o, og, f)
-        if not lags:
-            AS.log(f"timeline a={a:.4f}: koi offset nahi mila")
-            continue
-        states, sim, thr = _path(AS, o, og, f, fg, lags)
-        segs = _segments(states, lags, sim)
-        matched = sum(s[1] - s[0] for s in segs if s[2] is not None)
-        cover = matched / len(o)
-        vals = []
-        for s0, s1, lag in segs:
-            if lag is not None:
-                k = lags.index(lag) if lag in lags else None
-                if k is not None:
-                    vals.append(sim[s0:s1, k][og[s0:s1]])
-        conf = float(np.median(np.concatenate(vals))) if vals and sum(len(v) for v in vals) else 0.0
-        AS.log(f"timeline a={a:.4f}: lags={len(lags)} thr={thr:.2f} coverage={cover:.2f} conf={conf:.2f} :: "
-               + "; ".join(f"[{x / FPS:.2f}-{y / FPS:.2f} " + ("ORIG]" if l is None else f"{l / FPS:+.3f}]")
-                           for x, y, l in segs[:80]))
-        # speed galat ho to offset seedhi (chhote-chhote kadam) ki tarah badalta hai — tab agli speed aazmao
-        stairs = sum(1 for p, q in zip(segs, segs[1:])
-                     if p[2] is not None and q[2] is not None and 0 < abs(q[2] - p[2]) <= FPS // 2)
-        rank = cover - 0.01 * stairs
-        if best is None or rank > best[0]:
-            best = (rank, segs, a, conf, cover)
-        if cover >= 0.7 and stairs < 4:
-            break
-    if best is None or best[4] < MIN_COVERAGE:
+            progress("🔎 Timeline — video speed check...")
+        res = {k: _speed_score(AS, o, og, _at(k)[0]) for k in speeds}
+        top = max(v[0] for v in res.values())
+        near = [k for k in speeds if res[k][0] >= top - 0.02]
+        a = min(near, key=lambda k: (round(res[k][1], 4), speeds.index(k)))
+        AS.log("timeline speeds: " + " ".join(f"{k:.4f}={v[0]:.3f}/{v[1]:.4f}" for k, v in res.items()) + f" -> {a:.4f}")
+
+    f, fg = _at(a)
+    lags = _candidate_lags(AS, o, og, f, progress)
+    if not lags:
+        AS.log(f"timeline a={a:.4f}: koi offset nahi mila")
         return None
-    _r, segs, a, conf, _c = best
+    if progress:
+        progress("🔎 Timeline — scenes jod raha hoon...")
+    states, sim, thr = _path(AS, o, og, f, fg, lags)
+    segs = _segments(states, lags, sim)
+    cover = sum(s[1] - s[0] for s in segs if s[2] is not None) / len(o)
+    vals = [sim[s0:s1, lags.index(lag)][og[s0:s1]] for s0, s1, lag in segs if lag is not None and lag in lags]
+    conf = float(np.median(np.concatenate(vals))) if vals and sum(len(v) for v in vals) else 0.0
+    AS.log(f"timeline a={a:.4f}: lags={len(lags)} thr={thr:.2f} coverage={cover:.2f} conf={conf:.2f} :: "
+           + "; ".join(f"[{x / FPS:.2f}-{y / FPS:.2f} " + ("ORIG]" if l is None else f"{l / FPS:+.3f}]")
+                       for x, y, l in segs[:80]))
+    if cover < MIN_COVERAGE:
+        return None
     return [(x / FPS, y / FPS, None if l is None else l / FPS) for x, y, l in segs], a, conf
 
+
+# ───────────────────────── alag process (bot ko bachane ke liye) ─────────────────────────
+def _free_mb():
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def analyze_isolated(AS, orig, fan, speeds, progress=None):
+    """analyze() ko child process mein chalao. Result ya None; wajah hamesha log mein."""
+    work = tempfile.mkdtemp(prefix="tl_", dir=os.path.dirname(os.path.abspath(str(orig))))
+    msg_path, res_path = os.path.join(work, "msg.txt"), os.path.join(work, "result.json")
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               MALLOC_ARENA_MAX="2")
+    proc = None
+    try:
+        with open(os.path.join(work, "err.txt"), "wb") as err:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), str(orig), str(fan), work] + [repr(s) for s in speeds],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err, env=env, start_new_session=True)
+        t0, seen, low = time.time(), 0, None
+
+        def _drain():
+            nonlocal seen
+            if not os.path.isfile(msg_path):
+                return
+            with open(msg_path, "rb") as fh:
+                fh.seek(seen)
+                data = fh.read()
+            data = data[:data.rfind(b"\n") + 1]
+            seen += len(data)
+            for line in data.decode("utf-8", "ignore").splitlines():
+                if line.startswith("P ") and progress:
+                    progress(line[2:])
+                elif line.startswith("L "):
+                    AS.log(line[2:])
+
+        while proc.poll() is None:
+            AS._check_cancel()
+            _drain()
+            free = _free_mb()
+            if free is not None:
+                low = free if low is None else min(low, free)
+                if free < MIN_FREE_MB:
+                    AS.log(f"timeline: free RAM {free}MB — analysis roka (bot bachane ke liye)")
+                    return None
+            if time.time() - t0 > TIME_LIMIT:
+                AS.log(f"timeline: {TIME_LIMIT}s se zyada laga — roka")
+                return None
+            time.sleep(0.5)
+        _drain()
+        AS.log(f"timeline process rc={proc.returncode} time={time.time() - t0:.0f}s lowest_free={low}MB")
+        if proc.returncode != 0 or not os.path.isfile(res_path):
+            with open(os.path.join(work, "err.txt"), "rb") as fh:
+                AS.log("timeline stderr: " + fh.read()[-800:].decode("utf-8", "ignore"))
+            return None
+        with open(res_path) as fh:
+            data = json.load(fh)
+        if not data:
+            return None
+        segs, a, conf = data
+        return [tuple(x) for x in segs], a, conf
+    finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)       # child + uske ffmpeg
+            except OSError:
+                pass
+            proc.wait()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _child(argv):
+    orig, fan, work, speeds = argv[0], argv[1], argv[2], [float(x) for x in argv[3:]]
+    try:
+        os.nice(10)                                       # bot ke baaki kaam pehle
+        with open("/proc/self/oom_score_adj", "w") as fh:
+            fh.write("1000")                              # RAM khatam ho to kernel pehle ISE mare, bot ko nahi
+    except OSError:
+        pass
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "audio_sync_child", os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_sync.py"))
+    AS = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = AS
+    spec.loader.exec_module(AS)
+    out = open(os.path.join(work, "msg.txt"), "a", buffering=1, encoding="utf-8")
+
+    class _Log:
+        def add(self, m):
+            out.write("".join(f"L {x}\n" for x in str(m).splitlines()))
+
+    AS.set_log(_Log())
+    try:
+        res = analyze(AS, orig, fan, speeds, work, lambda t: out.write(f"P {t}\n"))
+        with open(os.path.join(work, "result.json"), "w") as fh:
+            json.dump(res, fh)
+    finally:
+        AS.cleanup_temp()
 
 # ───────────────────────── audio assembly ─────────────────────────
 def _decode(AS, src, idx, ch, dst, af=""):
@@ -281,11 +441,9 @@ def build_audio(AS, orig, fan, segments, fan_idx, ch, duration, shift, a, delay,
             if no:
                 O = np.memmap(org_pcm, dtype=np.int16, mode="r", shape=(no, ch))
         total = int(round(duration * ASR))
-        out = np.memmap(dst, dtype=np.int16, mode="w+", shape=(total, ch))
-        fade = int(0.015 * ASR)
+        fade, CHUNK = int(0.015 * ASR), 10 * ASR
 
-        def _put(src, start, x0, x1):
-            L = x1 - x0
+        def _put(src, start, L):
             buf = np.zeros((L, ch), dtype=np.float32)
             lo, hi = max(0, -start), min(L, len(src) - start)
             if hi > lo:
@@ -306,31 +464,47 @@ def build_audio(AS, orig, fan, segments, fan_idx, ch, duration, shift, a, delay,
                         rf.append(float(np.sqrt(np.mean(F[j:j + ASR].astype(np.float32) ** 2))))
             if ro and np.median(ro) > 30 and np.median(rf) > 30:
                 gain = float(min(2.0, max(0.5, np.median(rf) / np.median(ro))))
-        filled = 0.0
-        for t0, t1, lag in segments:
-            AS._check_cancel()
-            x0, x1 = int(round(t0 * ASR)), min(total, int(round(t1 * ASR)))
-            if t1 >= duration - 0.25:
-                x1 = total
-            if x1 <= x0:
-                continue
-            if lag is None:
-                filled += (x1 - x0) / ASR
-                if O is None:
+        filled, pos = 0.0, 0
+        with open(dst, "wb") as out:                       # 10-10 sec karke likho — RAM mein poora hissa kabhi nahi
+            def _silence(upto):
+                nonlocal pos
+                while pos < upto:
+                    n = min(CHUNK, upto - pos)
+                    out.write(bytes(n * ch * 2))
+                    pos += n
+
+            for t0, t1, lag in segments:
+                x0, x1 = max(pos, int(round(t0 * ASR))), min(total, int(round(t1 * ASR)))
+                if t1 >= duration - 0.25:
+                    x1 = total
+                if x1 <= x0:
                     continue
-                buf = _put(O, x0, x0, x1) * gain
-            else:
-                buf = _put(F, x0 + int(round((lag + delay - shift) * ASR)), x0, x1)
-            n = min(fade, len(buf) // 2)
-            if n:
-                ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
-                if x0 > 0:
-                    buf[:n] *= ramp
-                if x1 < total:
-                    buf[-n:] *= ramp[::-1]
-            out[x0:x1] = np.clip(buf, -32768, 32767).astype(np.int16)
-        out.flush()
-        del out, F, O
+                _silence(x0)
+                src = O if lag is None else F
+                off = 0 if lag is None else int(round((lag + delay - shift) * ASR))
+                vol = gain if lag is None else 1.0
+                if lag is None:
+                    filled += (x1 - x0) / ASR
+                if src is None:
+                    _silence(x1)
+                    continue
+                n = min(fade, (x1 - x0) // 2)
+                for c0 in range(x0, x1, CHUNK):
+                    AS._check_cancel()
+                    c1 = min(x1, c0 + CHUNK)
+                    buf = _put(src, c0 + off, c1 - c0) * vol
+                    if n:                                   # jod par 15ms fade (click na aaye)
+                        p = np.arange(c0, c1)
+                        env = np.ones(len(p), dtype=np.float32)
+                        if x0 > 0:
+                            env = np.minimum(env, (p - x0) / n)
+                        if x1 < total:
+                            env = np.minimum(env, (x1 - 1 - p) / n)
+                        buf *= env.astype(np.float32)[:, None]
+                    out.write(np.clip(buf, -32768, 32767).astype(np.int16).tobytes())
+                    pos = c1
+            _silence(total)
+        del F, O
         AS.log(f"timeline audio: orig-fill={filled:.1f}s gain={gain:.2f}")
         return filled
     finally:
@@ -339,3 +513,7 @@ def build_audio(AS, orig, fan, segments, fan_idx, ch, duration, shift, a, delay,
                 os.remove(p)
             except OSError:
                 pass
+
+
+if __name__ == "__main__":
+    _child(sys.argv[1:])

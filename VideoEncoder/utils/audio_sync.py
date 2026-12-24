@@ -584,7 +584,11 @@ def analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 0
             lag_max: float = DEFAULT_LAG_MAX, progress=None) -> SyncResult:
     """Offset + drift nikalo. progress(text) optional (thread se bulaya jaata hai)."""
     try:
-        return _analyze(orig, fan, orig_audio_idx, fan_audio_idx, lag_max, progress)
+        res = _analyze(orig, fan, orig_audio_idx, fan_audio_idx, lag_max, progress)
+        if not res.timeline:
+            res.warnings.append("Timeline engine nahi chal paya — purana tareeka laga, gayab scene mein original audio "
+                                "NAHI bhara gaya (wajah log mein)")
+        return res
     finally:
         cleanup_temp()                    # auto-repair ki temp files hatao
 
@@ -603,10 +607,9 @@ def _analyze(orig: str, fan: str, orig_audio_idx: int = 0, fan_audio_idx: int = 
     # ── r34: frame-by-frame timeline (cut / promo / aage-peeche scene sab; gayab hissa = original audio) ──
     try:
         from . import timeline_sync as TS
-        me = __import__(__name__, fromlist=["x"])
         first = res.a if (res is not None and res.drift) else 1.0
-        speeds = list(dict.fromkeys((first,) + A_CANDIDATES))   # agli speed tabhi aazmayi jaati hai jab pehli fit na ho
-        tl = TS.analyze(me, orig, fan, speeds, progress)
+        speeds = list(dict.fromkeys((first,) + A_CANDIDATES))   # sabse fit speed sasta test karke chunti hai
+        tl = TS.analyze_isolated(__import__(__name__, fromlist=["x"]), orig, fan, speeds, progress)
     except SyncError as e:
         if str(e) == "Cancelled":
             raise
@@ -1040,7 +1043,7 @@ def _segment_analysis(orig, fan, oai, fai, od, fd, lag_max, progress=None):
 
 
 
-ENGINE = "r34"           # report mein dikhta hai — pata chale bot par kaunsa code chal raha hai
+ENGINE = "r35"           # report mein dikhta hai — pata chale bot par kaunsa code chal raha hai
 
 
 def parse_cut(tok: str):
