@@ -65,7 +65,7 @@ CATALOG = [
         ("/savelogin", "/savelogin", "Apna Telegram account connect karo (save-restricted ke liye)."),
         ("/savelogout", "/savelogout", "Connected account / session hata do."),
         ("/rename", "/rename [naya naam] (file pe reply)", "File ka naam badal ke (metadata + thumb ke saath) upload."),
-        ("/sync", "/sync [hindi|english] [+0.3] (fan-dub file pe reply)", "Fan-dub audio ko original video se lip-sync karke mux (sirf fan dub ya original + fan dub)."),
+        ("/sync", "/sync (fan-dub file pe reply) | /sync settings | queue | done | cancel", "Fan-dub audio ko original video se lip-sync karke mux; poore season ke episode line mein laga sakte ho."),
         ("/upload_delay", "/upload_delay <min|off>", "Auto-monitor post aane ke itne min baad upload shuru."),
         ("/daily_limit", "/daily_limit <n|off|reset>", "Auto-upload ek din mein max itne videos."),
         ("/vupload", "/vupload", "Video upload (sudo)."),
