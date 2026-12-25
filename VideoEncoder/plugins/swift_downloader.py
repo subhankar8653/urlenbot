@@ -20,6 +20,8 @@ import asyncio
 import functools
 import glob
 import os
+from urllib.parse import urljoin
+import subprocess
 import shutil
 import re
 import threading
@@ -279,6 +281,54 @@ def _quality_from(text: str) -> str:
         if q in t:
             return q
     return "unknown"
+
+
+# ─────────────────────────────────────────────
+#  Page pe sirf "Original" button (360p/720p/1080p kuch nahi)
+# ─────────────────────────────────────────────
+def _original_only_link(html: str):
+    """Sirf "Original" download ho to uska href, warna None."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    btns = []
+    for tag in soup.find_all(["a", "button"]):
+        if "d-none" in (tag.get("class") or []):
+            continue
+        label = tag.get_text(separator=" ", strip=True).lower()
+        if re.search(r"(?<!\d)(2160|1080|720|480|360)\s*p\b", label):
+            return None                       # koi quality button hai => normal flow
+        href = (tag.get("href") or "").strip()
+        if len(href) < 10 or href.startswith(("#", "about:")) or "javascript" in href:
+            continue
+        btns.append((label, tag.get("class") or [], href))
+    for label, _cls, href in btns:
+        if "original" in label:
+            return href
+    dl = [b for b in btns if "dl-btn" in b[1]]          # text button ke bahar ho (sirf icon wala link)
+    if len(dl) == 1 and "original" in soup.get_text(" ").lower():
+        return dl[0][2]
+    return None
+
+
+def _label_original(path: str) -> str:
+    """Original file ki asli quality (video height) naam mein jodo — upload/caption isi se quality padhte hain."""
+    if _quality_from(os.path.basename(path)) != "unknown":
+        return path
+    h = 0
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height",
+                              "-of", "csv=p=0", path], capture_output=True, text=True, timeout=60).stdout
+        h = int(out.strip().split(",")[0])
+    except Exception as e:  # noqa: BLE001
+        LOGGER.warning(f"[Swift] original height nahi padh paya: {e!r}")
+    q = "480p" if not h else "360p" if h <= 400 else "480p" if h <= 576 else "720p" if h <= 800 else \
+        "1080p" if h <= 1200 else "2160p"
+    base, ext = os.path.splitext(path)
+    new = f"{base} {q}{ext or '.mp4'}"
+    try:
+        os.replace(path, new)
+        return new
+    except OSError:
+        return path
 
 
 # ─────────────────────────────────────────────
@@ -781,6 +831,7 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
         progress["step"] = "360p button dhundh raha hoon..."
         LOGGER.info("[Swift] Starting 360p scan loop (max 20s)...")
         found_360p = False
+        _orig_seen = 0
         for scan_num in range(1, SCAN_MAX_TRIES + 1):
             if fast:
                 # Popups har tick pe nahi — har 4th tick pe check karo (window_handles
@@ -794,6 +845,15 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
                 hit = _scan_for_360p(driver)
             if hit:
                 LOGGER.info(f"[Swift] ✅ 360p gate PASSED at scan #{scan_num} (~{scan_num * SCAN_INTERVAL:.1f}s)")
+                found_360p = True
+                break
+            # Sirf "Original" button ~5s tak dikhe aur koi quality na aaye => usi ko lo, ruko mat
+            try:
+                _orig_seen = _orig_seen + 1 if _original_only_link(driver.page_source) else 0
+            except Exception:
+                _orig_seen = 0
+            if _orig_seen * SCAN_INTERVAL >= 5:
+                LOGGER.info("[Swift] Page pe sirf Original button — usi ko download karenge")
                 found_360p = True
                 break
             LOGGER.info(f"[Swift] Scan #{scan_num}/{SCAN_MAX_TRIES} — 360p not yet visible")
@@ -820,7 +880,16 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
                                   f"• buttons {_t_gate - _t_get:.1f} • links {_t_col - _t_gate:.1f})")
         LOGGER.info(f"[Swift] ⏱ {progress['timing_txt']}")
 
-        if fast:
+        _orig_href = _original_only_link(driver.page_source)
+        if _orig_href:
+            _orig_href_full = next((l["href"] for l in download_links if l["href"] == _orig_href), _orig_href)
+            download_links = [{"href": urljoin(swift_url, _orig_href_full), "quality": "original", "label": "Original"}]
+            quality_filter = None             # chuni hui quality page pe hai hi nahi — Original hi sab kuch hai
+            progress["original_only"] = True
+        else:
+            progress.pop("original_only", None)
+
+        if fast and not _orig_href:
             # Sirf quality-labelled links — nav/ad anchors ko top-4 slot lene se roko
             known = [l for l in download_links if l["quality"] != "unknown"]
             if known:
@@ -953,6 +1022,9 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
                         if dl.isSuccessful():
                             fpath = dl.get_dest()
                             if fpath and os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
+                                if progress.get("original_only"):
+                                    fpath = _label_original(fpath)
+                                    q = _quality_from(os.path.basename(fpath))
                                 fast_downloaded_files.append(fpath)
                                 qualities_clicked.append(q)
                                 LOGGER.info(f"[Swift] Fast-downloaded ({q}): {fpath}")
@@ -1046,6 +1118,8 @@ def _scrape_and_download(swift_url: str, dl_dir: str, status_cb=None, quality_fi
                 time.sleep(2)  # was 5s — faster polling, less idle wait
 
             result["files"] = list(dict.fromkeys(fast_downloaded_files + _get_done_files(dl_dir)))
+            if progress.get("original_only"):          # browser se aayi file pe bhi asli quality likho
+                result["files"] = [_label_original(f) for f in result["files"] if os.path.isfile(f)]
 
     except Exception as e:
         result["error"] = str(e)
@@ -1701,6 +1775,10 @@ async def _pipeline_run(client, message, msg, prefix, swift_url, dl_dir, episode
     started_q = set()
 
     async def _start(path):
+        if progress.get("original_only"):
+            if started_q:
+                return                  # ek hi file hai — dobara nahi
+            path = _label_original(path)
         _sq = _quality_from(os.path.basename(path))
         if path in tasks or _sq in started_q:
             return          # same quality dobara upload nahi (rename ke baad naya naam aata hai)
@@ -1722,7 +1800,7 @@ async def _pipeline_run(client, message, msg, prefix, swift_url, dl_dir, episode
     fb_tasks: dict = {}
 
     def _fb_missing_on_swift() -> list:
-        if not _fb_on:
+        if not _fb_on or progress.get("original_only"):
             return []
         want = [q for q in _fb_qs if q not in started_q and q not in fb_tasks]
         if not want:

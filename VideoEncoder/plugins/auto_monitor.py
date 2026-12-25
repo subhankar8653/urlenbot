@@ -1234,6 +1234,16 @@ async def _episode_quality_poller_impl(
             return success, sent_msg, quality
 
         async def _start(path):
+            if _poll_prog.get("original_only") and path not in up_tasks and not started_q:
+                # Page pe sirf Original hai: yahi ek file poora episode hai — baki qualities ka intezaar nahi
+                from .swift_downloader import _label_original
+                if os.path.isfile(path):
+                    path = _label_original(path)
+                    _oq = _quality_from(os.path.basename(path))
+                    TARGET_QUALITIES_SET.clear()
+                    TARGET_QUALITIES_SET.add(_oq)
+                    remaining.clear()
+                    remaining.add(_oq)
             q = _quality_from(os.path.basename(path))
             if path in up_tasks or q in started_q:
                 return          # same quality dobara nahi (upload ke baad rename se naya naam aata hai)
@@ -1374,7 +1384,7 @@ async def _episode_quality_poller_impl(
 
         def _fb_missing_on_swift() -> list:
             """Fallback-qualities jo abhi baaki hain aur Swift page ke links mein nahi hain."""
-            if not _fb_on:
+            if not _fb_on or _poll_prog.get("original_only"):
                 return []
             want = [q for q in _fb_qs if q in remaining and q not in started_q and q not in fb_tasks]
             if not want:

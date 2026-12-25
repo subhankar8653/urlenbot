@@ -37,6 +37,8 @@ from .sync_dub import (_do_fast, _do_sync, _download, _drop_orig, _is_media_msg,
 
 _U: dict = {}                       # uid -> {"eps": [...], "worker", "wake", "job", "next"}
 _RUN = asyncio.Lock()               # ek time pe ek hi sync (server ki RAM kam hai)
+QUIET = 12                          # aakhri file ke itne sec baad sabse kam quality se kaam shuru
+CLOSE_MANY, CLOSE_ONE = 60, 180     # itni der koi nayi file na aaye to list apne aap band (Done bhoolne par)
 _STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(download_dir)), "sync_queue.json")
 _MODES = {"only": "🎙 Sirf Fan Dub", "both": "➕ Original + Fan Dub", "ask": "❓ Har episode pe poocho"}
 
@@ -71,7 +73,7 @@ def _state(uid: int) -> dict:
 
 def _new_ep(st: dict, chat: int, fan: Message, args: dict, mode) -> dict:
     ep = {"id": st["next"], "chat": chat, "fan": fan, "args": args, "mode": mode, "items": [], "closed": False,
-          "first_done": False, "results": [], "card": None, "sess": None}
+          "first_done": False, "results": [], "card": None, "sess": None, "last_add": 0.0, "card_task": None}
     st["next"] += 1
     st["eps"].append(ep)
     return ep
@@ -168,10 +170,12 @@ async def _card(bot: Client, ep: dict):
             f"Qualities: <b>{', '.join(got) or 'abhi koi nahi'}</b>\n\n")
     rows = []
     if not got:
-        text += "Ab <b>sabse kam quality</b> (jaise 480p) ki <b>ORIGINAL</b> file bhejo."
+        text += ("Ab <b>ORIGINAL</b> ki saari qualities (360p / 480p / 720p / 1080p) <b>ek saath</b> bhej do.\n"
+                 "Sabse kam wali main khud chun ke pehle chalaunga.")
     else:
-        text += ("Baki qualities (720p / 1080p) bhejo — abhi download nahi hongi. Phir <b>✅ Done</b> dabao.\n"
-                 "<i>Agla episode: uske fan-dub pe /sync (ye list apne aap band ho jayegi).</i>")
+        text += (f"{QUIET}s tak nayi file na aaye to sabse kam quality se kaam shuru ho jayega.\n"
+                 "Sab bhej diya ho to <b>✅ Done</b> dabao (turant shuru).\n"
+                 "<i>Agla episode: uske fan-dub pe /sync.</i>")
         if not ep["mode"]:
             rows.append([InlineKeyboardButton(_MODES[m], callback_data=f"snq:mode:{ep['id']}:{m}")
                          for m in ("only", "both")])
@@ -187,10 +191,19 @@ async def _card(bot: Client, ep: dict):
                                         reply_markup=InlineKeyboardMarkup(rows))
 
 
+async def _card_later(bot: Client, ep: dict):
+    await asyncio.sleep(1.5)
+    ep["card_task"] = None
+    if not ep["closed"]:
+        await _card(bot, ep)
+
+
 async def _close(bot: Client, uid: int, ep: dict):
     if ep["closed"]:
         return
     ep["closed"] = True
+    if ep["card_task"] is not None:
+        ep["card_task"].cancel()
     st = _state(uid)
     if not ep["items"] and not ep["first_done"]:
         _remove(st, ep)
@@ -236,19 +249,28 @@ def _remove(st: dict, ep: dict):
 
 # ───────────────────────── worker ─────────────────────────
 def _next_item(ep: dict):
-    """Pehli (sabse kam) quality turant; baki tabhi jab list band (Done) ho jaye."""
+    """Hamesha sabse kam quality. Pehli: files aana rukte hi (ya Done). Baki: list band hone par."""
     if not ep["items"] or not ep["mode"]:
         return None
-    if not ep["first_done"]:
-        return ep["items"][0]
-    if not ep["closed"]:
+    if not ep["closed"] and (ep["first_done"] or time.time() - ep["last_add"] < QUIET):
         return None
+    by_label = all(i["label"].rstrip("p").isdigit() for i in ep["items"])
 
-    def _q(i):
-        lb = i["label"].rstrip("p")
-        return int(lb) if lb.isdigit() else 99999
+    def _rank(i):
+        size = getattr(_media(i["msg"]), "file_size", 0) or 0
+        return (int(i["label"].rstrip("p")) if by_label else 0, size)
 
-    return min(ep["items"], key=_q)
+    return min(ep["items"], key=_rank)
+
+
+def _wait_for(ep: dict):
+    """Worker kitni der soye (None = jab tak koi jagaye)."""
+    if ep["closed"] or not ep["mode"] or not (ep["items"] or ep["first_done"]):
+        return None
+    if not ep["first_done"]:
+        return max(0.05, ep["last_add"] + QUIET - time.time())
+    many = len(ep["items"]) + len(ep["results"]) > 1
+    return max(0.05, ep["last_add"] + (CLOSE_MANY if many else CLOSE_ONE) - time.time())
 
 
 async def _worker(bot: Client, uid: int, st: dict):
@@ -261,7 +283,12 @@ async def _worker(bot: Client, uid: int, st: dict):
                 if ep["closed"] and not ep["items"]:
                     await _finish_ep(bot, st, ep)
                 else:
-                    await st["wake"].wait()            # original / mode / Done ka intezaar
+                    delay = _wait_for(ep)
+                    try:
+                        await asyncio.wait_for(st["wake"].wait(), delay)   # original / mode / Done ka intezaar
+                    except asyncio.TimeoutError:
+                        if ep["first_done"] and not ep["closed"] and (_wait_for(ep) or 1) <= 0.05:
+                            await _close(bot, uid, ep)
                 continue
             async with _RUN:
                 if _U.get(uid) is not st or ep not in st["eps"] or item not in ep["items"]:
@@ -379,7 +406,10 @@ async def _add_original(bot: Client, uid: int, ep: dict, media: Message):
             await media.reply("☝️ Ye file pehle se li ja chuki hai.")
             return
         ep["items"].append(_item(media))
-        await _card(bot, ep)
+        ep["last_add"] = time.time()
+        if ep["card_task"] is not None:
+            ep["card_task"].cancel()
+        ep["card_task"] = asyncio.ensure_future(_card_later(bot, ep))   # 4 file = 1 card (flood se bachao)
     _save()
     _kick(bot, uid)
 
@@ -411,8 +441,8 @@ async def _cancel_all(uid: int):
 
 _HELP = ("🎙 <b>Fan Dub Sync</b>\n\n"
          "1️⃣ Fan-dub file pe reply: <code>/sync</code>\n"
-         "2️⃣ <b>Sabse kam quality</b> ki original bhejo (kaam shuru)\n"
-         "3️⃣ Baki qualities bhejo → <b>✅ Done</b>\n"
+         "2️⃣ Original ki <b>saari qualities ek saath</b> bhejo (sabse kam wali khud pehle chalegi)\n"
+         "3️⃣ <b>✅ Done</b>\n"
          "4️⃣ Agle episode ke liye yahi dobara — sab line mein lagte jayenge\n\n"
          "<code>/sync settings</code> — Sirf Fan Dub / Original + Fan Dub pehle se set\n"
          "<code>/sync queue</code> — line dekho\n"
